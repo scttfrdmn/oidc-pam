@@ -950,7 +950,7 @@ func (p *OIDCProvider) getDeviceAuthorizationEndpoint() (string, error) {
 	// (HTTPS + issuer-host match) as discovered/configured endpoints, so a
 	// discovery failure cannot cause requests to be sent to an unvalidated URL.
 	fallback := func() (string, error) {
-		guessed := p.Config.Issuer + "/protocol/openid-connect/auth/device"
+		guessed := issuerURL.JoinPath("protocol", "openid-connect", "auth", "device").String()
 		if err := validateEndpoint(guessed); err != nil {
 			return "", fmt.Errorf("device authorization endpoint could not be discovered and the fallback was rejected: %w", err)
 		}
@@ -958,7 +958,7 @@ func (p *OIDCProvider) getDeviceAuthorizationEndpoint() (string, error) {
 	}
 
 	// Try to discover from provider metadata
-	discoveryURL := p.Config.Issuer + "/.well-known/openid-configuration"
+	discoveryURL := issuerURL.JoinPath(".well-known", "openid-configuration").String()
 
 	resp, err := p.httpClient.Get(discoveryURL)
 	if err != nil {
