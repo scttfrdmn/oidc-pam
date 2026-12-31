@@ -21,6 +21,7 @@ import (
 	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/rs/zerolog/log"
 	"github.com/scttfrdmn/oidc-pam/pkg/config"
+	"github.com/scttfrdmn/oidc-pam/pkg/security"
 	"golang.org/x/oauth2"
 )
 
@@ -478,7 +479,7 @@ func (p *OIDCProvider) StartDeviceFlow(req *AuthRequest) (*DeviceFlow, error) {
 		return nil, fmt.Errorf("provider returned invalid expires_in value: %d (must be 1–%d seconds)", deviceResp.ExpiresIn, maxDeviceCodeExpiry)
 	}
 
-	if err := validateDeviceAuthLengths(&deviceResp); err != nil {
+	if err := validateDeviceAuthResponse(&deviceResp); err != nil {
 		return nil, err
 	}
 
@@ -527,12 +528,21 @@ func (p *OIDCProvider) StartDeviceFlow(req *AuthRequest) (*DeviceFlow, error) {
 	return deviceFlow, nil
 }
 
-// validateDeviceAuthLengths rejects a device authorization response whose
-// user-facing strings are too long to fit in the response the PAM module reads
-// (#162). Refusing here fails the login for the one user whose provider misbehaves,
-// with the provider and field named in the error; letting it through fails every
-// login on the host with an unparseable response.
-func validateDeviceAuthLengths(resp *DeviceAuthResponse) error {
+// validateDeviceAuthResponse rejects a device authorization response whose
+// user-facing strings can't safely be shown.
+//
+// They have to fit in the response the PAM module reads (#162). Refusing here
+// fails the login for the one user whose provider misbehaves, with the provider
+// and field named in the error; letting it through fails every login on the host
+// with an unparseable response.
+//
+// They also go to the user's terminal as they are, in the instructions and the
+// prompt, so a control character in one is an escape sequence the provider gets
+// to send that terminal (#230). A real verification URI or user code never has
+// one: RFC 8628 user codes are typed by a person, and a URI can't contain them
+// unescaped. So the response is refused rather than cleaned. A URI with a
+// character removed is a different URI, and the user would be sent there.
+func validateDeviceAuthResponse(resp *DeviceAuthResponse) error {
 	fields := []struct {
 		name  string
 		value string
@@ -547,6 +557,11 @@ func validateDeviceAuthLengths(resp *DeviceAuthResponse) error {
 		if len(field.value) > field.max {
 			return fmt.Errorf("provider returned a %s of %d bytes, over the %d-byte limit",
 				field.name, len(field.value), field.max)
+		}
+		for _, r := range field.value {
+			if security.DisallowedTerminalRune(r) {
+				return fmt.Errorf("provider returned a %s containing control character %U", field.name, r)
+			}
 		}
 	}
 

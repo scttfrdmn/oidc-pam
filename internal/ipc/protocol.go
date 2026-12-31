@@ -131,6 +131,9 @@ func authStatus(r *auth.AuthResponse) string {
 // populated only when authorized. A reply built without a status is an error
 // reply. So a handler that sets Success and forgets Status sends a failure, not a
 // grant: the mistake fails closed.
+//
+// It also bounds and filters the fields the provider chose (boundReplyFields), so
+// no path can send an oversized group list or a control character in email.
 func finalizeResponse(r *Response) {
 	r.ProtocolVersion = ProtocolVersion
 	if r.Status == "" {
@@ -140,6 +143,7 @@ func finalizeResponse(r *Response) {
 	if r.Status != StatusAuthorized {
 		r.UserID = ""
 	}
+	boundReplyFields(r)
 }
 
 // The login types version 1 defines. login_type is optional, and empty is treated
