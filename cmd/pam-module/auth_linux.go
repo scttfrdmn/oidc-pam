@@ -283,3 +283,17 @@ func mapBrokerRefusal(status, code *string) pam.PAMResultCode {
 
 	return pam.PAMResultCode(C.map_refusal(cStatus, cCode))
 }
+
+// logSafe runs the C module's log_safe over s with a dstlen-byte buffer and
+// returns what a log line would carry. A nil s is the NULL the module passes for
+// an absent field. dstlen must be at least 1.
+func logSafe(s *string, dstlen int) string {
+	var cs *C.char
+	if s != nil {
+		cs = C.CString(*s)
+		defer C.free(unsafe.Pointer(cs)) // #nosec G103 -- cgo: freeing a C.CString allocation
+	}
+	buf := (*C.char)(C.malloc(C.size_t(dstlen)))
+	defer C.free(unsafe.Pointer(buf)) // #nosec G103 -- cgo: freeing a C.malloc allocation
+	return C.GoString(C.log_safe(cs, buf, C.size_t(dstlen)))
+}

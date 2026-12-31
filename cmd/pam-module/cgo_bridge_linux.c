@@ -25,6 +25,17 @@
 // for it.
 #define RESPONSE_READ_TIMEOUT_MS 30000
 
+// The most of one untrusted string a log line carries; see log_safe. A field is a
+// status, a code, an account or a session ID, and a message is error_message.
+#define LOG_FIELD_LEN 256
+#define LOG_MESSAGE_LEN 512
+#define LOG_REQUEST_LEN 4096
+
+// log_safe into a buffer that lives as long as the enclosing block, so a log call
+// can escape its arguments in place: log_pam_message(..., "%s", SAFE(username)).
+#define SAFE_LEN(s, n) log_safe((s), (char[n]){0}, (n))
+#define SAFE(s) SAFE_LEN((s), LOG_FIELD_LEN)
+
 // Whether this invocation logs at LOG_DEBUG, taken from the module arguments by
 // parse_arguments.
 //
@@ -57,6 +68,74 @@ void log_pam_message(int priority, const char *format, ...) {
     closelog();
     
     va_end(args);
+}
+
+// Copy src into dst for a log line, replacing anything that could forge a line or
+// reach a terminal as an escape sequence with '?': C0 controls, DEL, C1 controls
+// (U+0080-U+009F), U+2028, U+2029, and any byte that is not part of well-formed
+// UTF-8. That is the set the broker strips from reply fields
+// (security.DisallowedTerminalRune), plus malformed bytes, because a lone 0x9B is
+// CSI to a terminal reading Latin-1 even though it is not UTF-8. The output is cut
+// at a character boundary to fit dstlen. NULL becomes "(none)".
+//
+// The strings logged here come from the broker's reply or from the client (the
+// PAM username, rhost and tty), and none of them is the module's to trust:
+// syslog and journald keep them raw, and an administrator reads them in a
+// terminal (#230, oauth2-pam#49).
+const char *log_safe(const char *src, char *dst, size_t dstlen) {
+    size_t in = 0, out = 0;
+    const unsigned char *s = (const unsigned char *)src;
+
+    if (dst == NULL || dstlen == 0) {
+        return "";
+    }
+    if (src == NULL) {
+        src = "(none)";
+        s = (const unsigned char *)src;
+    }
+
+    while (s[in] != '\0') {
+        unsigned char b = s[in];
+        size_t len = 1, i;
+        int safe = 1;
+
+        if (b < 0x80) {
+            safe = b >= 0x20 && b != 0x7f;
+        } else if (b >= 0xc2 && b <= 0xdf) {
+            len = 2;
+        } else if (b >= 0xe0 && b <= 0xef) {
+            len = 3;
+        } else if (b >= 0xf0 && b <= 0xf4) {
+            len = 4;
+        } else {
+            safe = 0; // a continuation byte, or a lead byte UTF-8 never uses
+        }
+        for (i = 1; safe && i < len; i++) {
+            if ((s[in + i] & 0xc0) != 0x80) {
+                safe = 0; // truncated sequence, including one cut by the NUL
+            }
+        }
+        if (!safe) {
+            len = 1; // malformed: replace this byte and look again at the next
+        } else if ((len == 2 && b == 0xc2 && s[in + 1] <= 0x9f) ||
+                   (len == 3 && b == 0xe2 && s[in + 1] == 0x80 &&
+                    (s[in + 2] == 0xa8 || s[in + 2] == 0xa9))) {
+            safe = 0; // C1, or U+2028/U+2029: well formed, so the whole character goes
+        }
+
+        if (out + (safe ? len : 1) >= dstlen) {
+            break;
+        }
+        if (safe) {
+            memcpy(dst + out, s + in, len);
+            out += len;
+        } else {
+            dst[out++] = '?';
+        }
+        in += len;
+    }
+    dst[out] = '\0';
+    return dst;
 }
 
 // Whether debug logging is in force right now. This is a separate function so a
@@ -147,7 +226,7 @@ int get_user_info(pam_handle_t *pamh, const char **username, const char **servic
     }
 
     log_pam_message(LOG_DEBUG, "User info - username: %s, service: %s, rhost: %s, tty: %s",
-                    *username, *service, *rhost, *tty);
+                    SAFE(*username), SAFE(*service), SAFE(*rhost), SAFE(*tty));
     
     return PAM_SUCCESS;
 }
@@ -284,7 +363,7 @@ int send_auth_request(int sock, const char *username, const char *service, const
     const char *request_str = json_object_to_json_string(request);
     size_t request_len = strlen(request_str);
     
-    log_pam_message(LOG_DEBUG, "Sending auth request: %s", request_str);
+    log_pam_message(LOG_DEBUG, "Sending auth request: %s", SAFE_LEN(request_str, LOG_REQUEST_LEN));
     
     // Send request — retry until all bytes are sent
     ssize_t total_sent = 0;
@@ -318,7 +397,7 @@ int send_check_session_request(int sock, const char *session_id, const char *use
     const char *request_str = json_object_to_json_string(request);
     size_t request_len = strlen(request_str);
 
-    log_pam_message(LOG_DEBUG, "Sending session check request: %s", request_str);
+    log_pam_message(LOG_DEBUG, "Sending session check request: %s", SAFE_LEN(request_str, LOG_REQUEST_LEN));
 
     ssize_t total_sent = 0;
     while (total_sent < (ssize_t)request_len) {
@@ -833,9 +912,8 @@ static int classify_response(json_object *obj, const char *username) {
         const char *message = json_get_string(obj, "error_message");
 
         log_pam_message(LOG_INFO, "Broker refused authentication (status=%s, error_code=%s): %s",
-                        status != NULL ? status : "(none)",
-                        code != NULL ? code : "(none)",
-                        message != NULL ? message : "(no message)");
+                        SAFE(status), SAFE(code),
+                        SAFE_LEN(message != NULL ? message : "(no message)", LOG_MESSAGE_LEN));
         return map_refusal(status, code);
     }
 
@@ -844,7 +922,7 @@ static int classify_response(json_object *obj, const char *username) {
     if (status == NULL || strcmp(status, "authorized") != 0) {
         log_pam_message(LOG_ERR, "Broker response has success=true but status=%s; "
                                  "only \"authorized\" grants access",
-                        status != NULL ? status : "(none)");
+                        SAFE(status));
         return PAM_AUTH_ERR;
     }
 
@@ -854,8 +932,7 @@ static int classify_response(json_object *obj, const char *username) {
     user_id = json_get_string(obj, "user_id");
     if (user_id == NULL || username == NULL || strcmp(user_id, username) != 0) {
         log_pam_message(LOG_ERR, "Broker authorized user_id=%s for a login as %s; refusing",
-                        user_id != NULL ? user_id : "(none)",
-                        username != NULL ? username : "(none)");
+                        SAFE(user_id), SAFE(username));
         return PAM_AUTH_ERR;
     }
 
@@ -1052,7 +1129,7 @@ int perform_authentication(pam_handle_t *pamh, const char *socket_path, const ch
     result = classify_response(response_obj, username);
     if (result != BROKER_PENDING) {
         if (result == PAM_SUCCESS) {
-            log_pam_message(LOG_INFO, "Authentication successful for user: %s", username);
+            log_pam_message(LOG_INFO, "Authentication successful for user: %s", SAFE(username));
         }
         json_object_put(response_obj);
         return result;
@@ -1078,7 +1155,7 @@ int perform_authentication(pam_handle_t *pamh, const char *socket_path, const ch
     json_object_put(response_obj);
 
     log_pam_message(LOG_INFO, "Waiting up to %ds for device authorization by user %s (session %s)",
-                    timeout_s, username, session_id);
+                    timeout_s, SAFE(username), SAFE(session_id));
 
     deadline = monotonic_seconds() + (timeout_s > 0 ? timeout_s : 0);
 
@@ -1117,14 +1194,14 @@ int perform_authentication(pam_handle_t *pamh, const char *socket_path, const ch
             log_pam_message(LOG_NOTICE, "Broker is rate limiting session checks; polling every %ds", poll_interval);
         } else if (result != BROKER_PENDING) {
             if (result == PAM_SUCCESS) {
-                log_pam_message(LOG_INFO, "Device authorization completed for user: %s", username);
+                log_pam_message(LOG_INFO, "Device authorization completed for user: %s", SAFE(username));
             }
             return result;
         }
 
         if (monotonic_seconds() >= deadline) {
             log_pam_message(LOG_NOTICE, "Device authorization not completed within %ds for user %s; denying",
-                            timeout_s, username);
+                            timeout_s, SAFE(username));
             return PAM_AUTH_ERR;
         }
     }
@@ -1147,11 +1224,11 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
         return retval;
     }
 
-    log_pam_message(LOG_INFO, "Authenticating user: %s", username);
+    log_pam_message(LOG_INFO, "Authenticating user: %s", SAFE(username));
 
     retval = perform_authentication(pamh, opts.socket_path, username, service, rhost, tty, opts.timeout_s);
     if (retval != PAM_SUCCESS) {
-        log_pam_message(LOG_INFO, "Authentication failed for user: %s (pam result %d)", username, retval);
+        log_pam_message(LOG_INFO, "Authentication failed for user: %s (pam result %d)", SAFE(username), retval);
     }
     return retval;
 }
@@ -1215,7 +1292,7 @@ PAM_EXTERN int pam_sm_acct_mgmt(pam_handle_t *pamh, int flags, int argc, const c
         return retval;
     }
     
-    log_pam_message(LOG_DEBUG, "Account management check for user: %s", username);
+    log_pam_message(LOG_DEBUG, "Account management check for user: %s", SAFE(username));
 
     return acct_mgmt_verdict();
 }
@@ -1238,7 +1315,7 @@ PAM_EXTERN int pam_sm_open_session(pam_handle_t *pamh, int flags, int argc, cons
         return retval;
     }
     
-    log_pam_message(LOG_INFO, "Opening session for user: %s", username);
+    log_pam_message(LOG_INFO, "Opening session for user: %s", SAFE(username));
     
     // Here we could:
     // 1. Set up SSH keys for the user
@@ -1266,7 +1343,7 @@ PAM_EXTERN int pam_sm_close_session(pam_handle_t *pamh, int flags, int argc, con
         return retval;
     }
     
-    log_pam_message(LOG_INFO, "Closing session for user: %s", username);
+    log_pam_message(LOG_INFO, "Closing session for user: %s", SAFE(username));
     
     // Here we could:
     // 1. Clean up SSH keys
