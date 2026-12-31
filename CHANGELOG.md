@@ -165,6 +165,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **An issuer that ends in `/` no longer breaks the device flow (#298).**
+  Device-endpoint discovery and the Keycloak-style fallback were built by
+  appending to the issuer string, so `https://idp.example.com/application/o/ssh-login/`
+  produced `ssh-login//.well-known/openid-configuration`. A provider that doesn't
+  collapse double slashes, such as Authentik 2026.8 and later, answered both
+  requests with 404, and every login failed with `DEVICE_FLOW_FAILED`. Both URLs
+  are now joined as paths. Reported by @dhilgarth, fixed by @DBrotkatze (#303).
 - **A request that names a provider is served by that provider, or refused
   (#287).** The IPC request had no `provider` field, so a client's choice was
   dropped during decoding and the login went to the default provider. A name the
