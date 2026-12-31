@@ -55,7 +55,9 @@ func TestAFailedLoginReportsWhyItFailed(t *testing.T) {
 				env.requiredGroups = []string{"hpc-admins"}
 				env.idp.Script(testoidc.Grant)
 			},
-			wantCode: "GROUP_DENIED",
+			// The audit trail says GROUP_DENIED; the wire says what protocol
+			// version 1 calls it (#306).
+			wantCode: "POLICY_DENIED",
 		},
 		{
 			name: "a policy wanted a trusted device",

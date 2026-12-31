@@ -156,9 +156,9 @@ func TestServerConnectionWithMalformedJSON(t *testing.T) {
 		t.Error("Expected malformed JSON to result in failure")
 	}
 	// On non-Linux platforms peer credential verification rejects the connection
-	// before JSON parsing, so PERMISSION_DENIED is also acceptable here.
-	if response.ErrorCode != "INVALID_REQUEST" && response.ErrorCode != "PERMISSION_DENIED" {
-		t.Errorf("Expected INVALID_REQUEST or PERMISSION_DENIED, got %s", response.ErrorCode)
+	// before JSON parsing, so PEER_REFUSED is also acceptable here.
+	if response.ErrorCode != "INVALID_REQUEST" && response.ErrorCode != "PEER_REFUSED" {
+		t.Errorf("Expected INVALID_REQUEST or PEER_REFUSED, got %s", response.ErrorCode)
 	}
 }
 

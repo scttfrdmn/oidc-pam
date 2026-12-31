@@ -228,7 +228,7 @@ func TestAdminClientSeesErrorShapedResponses(t *testing.T) {
 	var buf bytes.Buffer
 	if err := json.NewEncoder(&buf).Encode(&Response{
 		Success:      false,
-		ErrorCode:    "PERMISSION_DENIED",
+		ErrorCode:    "PEER_REFUSED",
 		ErrorMessage: "Connection rejected",
 	}); err != nil {
 		t.Fatalf("Encode: %v", err)
@@ -241,9 +241,9 @@ func TestAdminClientSeesErrorShapedResponses(t *testing.T) {
 
 	err := status.Err()
 	if err == nil {
-		t.Fatal("a PERMISSION_DENIED response decoded as a successful status")
+		t.Fatal("a PEER_REFUSED response decoded as a successful status")
 	}
-	if !strings.Contains(err.Error(), "PERMISSION_DENIED") {
+	if !strings.Contains(err.Error(), "PEER_REFUSED") {
 		t.Errorf("error %q does not mention the error code", err)
 	}
 }

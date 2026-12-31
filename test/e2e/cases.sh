@@ -494,8 +494,9 @@ case_privileged_account_refused() {
     attempt_login svcacct
 
     expect_login_refused "svcacct is uid 400, below the privileged threshold"
+    # The audit trail keeps the reason; the wire carries protocol v1's code (#306).
     expect_audit PRIVILEGED_ACCOUNT_DENIED
-    expect_module_log 'status=denied, error_code=PRIVILEGED_ACCOUNT_DENIED'
+    expect_module_log 'status=denied, error_code=MAPPING_REFUSED'
     expect_no_oidc_key_for svcacct
 }
 
@@ -525,8 +526,9 @@ case_group_denied() {
     attempt_login alice
 
     expect_login_refused "alice is in none of the required groups"
+    # The audit trail keeps the reason; the wire carries protocol v1's code (#306).
     expect_audit GROUP_DENIED
-    expect_module_log 'status=denied, error_code=GROUP_DENIED'
+    expect_module_log 'status=denied, error_code=POLICY_DENIED'
     expect_no_oidc_key_for alice
 }
 
@@ -567,10 +569,9 @@ case_account_stack_denies() {
 # its code, which is a real guarantee. The request one asserts only that the
 # request was not *served*, which holds however the race falls.
 #
-# The code is PERMISSION_DENIED, not PEER_AUTH_DENIED: two peer checks run in
-# sequence and the unconditional one always answers first, which is the other half
-# of #154. This asserts what the broker actually sends today, so the case fails
-# loudly when that is fixed rather than quietly passing on a changed guarantee.
+# The code is PEER_REFUSED, protocol v1's one code for every peer refused before
+# its request is read (#306). Which of the two peer checks answered is in the
+# broker's log, not on the wire.
 case_nonroot_ipc_rejected() {
     reset_state alice || return 1
 
@@ -578,10 +579,10 @@ case_nonroot_ipc_rejected() {
     refusal="$(runuser -u alice -- \
         bash -c "timeout 5 nc -U '${SOCKET}' </dev/null" 2>&1)"
     log "broker answered a silent non-root peer: ${refusal:-<nothing>}"
-    if grep -q 'PERMISSION_DENIED' <<<"${refusal}"; then
+    if grep -q 'PEER_REFUSED' <<<"${refusal}"; then
         log "the broker refused a non-root peer"
     else
-        fail "a non-root process was not refused with PERMISSION_DENIED"
+        fail "a non-root process was not refused with PEER_REFUSED"
     fi
 
     local request='{"type":"authenticate","user_id":"alice","login_type":"ssh","target_host":"client"}'

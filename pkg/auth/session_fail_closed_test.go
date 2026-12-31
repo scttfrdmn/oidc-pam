@@ -154,7 +154,7 @@ func TestDeviceFlowAdmitsATrustedDevice(t *testing.T) {
 //
 // No provider is registered. Every guard under test has to answer before the
 // provider is looked up, so a test that reaches the provider gets
-// PROVIDER_NOT_FOUND rather than a false pass — which is itself the assertion that
+// NO_PROVIDER rather than a false pass — which is itself the assertion that
 // the guard ran too late.
 func refreshTestBroker(t *testing.T, cfg *config.Config, session *Session) (*Broker, string) {
 	t.Helper()
@@ -459,7 +459,7 @@ func TestRefreshSessionRefusesWhatPolicyNoLongerAllows(t *testing.T) {
 
 // TestRefreshSessionAllowsWhatPolicyStillAllows is what stops the re-evaluation from
 // being an outage. A session whose identity still satisfies the policy must refresh
-// — and reaching PROVIDER_NOT_FOUND is the proof it got past every guard, since this
+// — and reaching NO_PROVIDER is the proof it got past every guard, since this
 // broker registers no provider.
 func TestRefreshSessionAllowsWhatPolicyStillAllows(t *testing.T) {
 	cfg := refreshTestConfig()
@@ -486,8 +486,8 @@ func TestRefreshSessionAllowsWhatPolicyStillAllows(t *testing.T) {
 	if resp.ErrorCode == "POLICY_DENIED" {
 		t.Fatalf("a session that still satisfies require_groups was denied by the re-evaluation: %+v", resp)
 	}
-	if resp.ErrorCode != "PROVIDER_NOT_FOUND" {
-		t.Errorf("error_code = %q, want PROVIDER_NOT_FOUND: the refresh should have got past every "+
+	if resp.ErrorCode != "NO_PROVIDER" {
+		t.Errorf("error_code = %q, want NO_PROVIDER: the refresh should have got past every "+
 			"guard and on to the token exchange", resp.ErrorCode)
 	}
 	if got := broker.getSession("still-allowed"); got == nil {

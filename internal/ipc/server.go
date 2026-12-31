@@ -409,7 +409,7 @@ func (s *Server) handleConnection(conn net.Conn) {
 	peerUID, err := s.verifyPeer(conn)
 	if err != nil {
 		log.Warn().Err(err).Msg("Rejected IPC connection from non-root peer")
-		s.sendErrorResponse(conn, "PERMISSION_DENIED", "Connection rejected")
+		s.sendErrorResponse(conn, "PEER_REFUSED", "Connection rejected")
 		return
 	}
 
@@ -420,7 +420,7 @@ func (s *Server) handleConnection(conn net.Conn) {
 			log.Warn().
 				Err(err).
 				Msg("Failed to get peer credentials, rejecting connection")
-			s.sendErrorResponse(conn, "PEER_AUTH_FAILED", "Failed to verify peer credentials")
+			s.sendErrorResponse(conn, "PEER_REFUSED", "Failed to verify peer credentials")
 			return
 		}
 		if uid != 0 {
@@ -428,7 +428,7 @@ func (s *Server) handleConnection(conn net.Conn) {
 				Uint32("uid", uid).
 				Uint32("gid", gid).
 				Msg("Connection from non-root process rejected")
-			s.sendErrorResponse(conn, "PEER_AUTH_DENIED", "Only root processes are allowed to connect")
+			s.sendErrorResponse(conn, "PEER_REFUSED", "Only root processes are allowed to connect")
 			return
 		}
 		log.Debug().
