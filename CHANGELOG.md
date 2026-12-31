@@ -32,8 +32,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   | `RATE_LIMITED` (pending pool full) | `AUTH_LIMIT_REACHED` | the host's unfinished logins |
   | `TOO_MANY_CONCURRENT_AUTHS` | `SERVER_BUSY` | the broker is already handling as many `authenticate` requests as it allows |
 
-  `SERVER_BUSY` was already what the connection cap sent. The contract does not
-  register it yet.
+  `SERVER_BUSY` was already what the connection cap sent, and version 1 now
+  registers it (oauth2-pam#149).
+- **The rest of the wire's codes follow the registry, too (#306).** oauth2-pam#149
+  registered the codes oidc-pam sent that version 1 lacked, under these
+  spellings. Only the wire changes: the audit trail's `error_code` keeps the
+  finer reason, and the reply's `error_message` names it in a fixed string.
+
+  | Was, on the wire | Now | Status |
+  |---|---|---|
+  | `GROUP_DENIED`, `GROUP_NOT_ALLOWED` | `POLICY_DENIED` | denied |
+  | `PRIVILEGED_ACCOUNT_DENIED`, `USERNAME_CLAIM_MISSING` | `MAPPING_REFUSED` | denied |
+  | `PERMISSION_DENIED`, `PEER_AUTH_FAILED`, `PEER_AUTH_DENIED` | `PEER_REFUSED` | error |
+  | `PROVIDER_NOT_FOUND` (refresh) | `NO_PROVIDER` | error |
+  | `NO_REFRESH_TOKEN`, and `REFRESH_FAILED` when the provider answers `invalid_grant` | `SESSION_EXPIRED` | expired |
+  | `REFRESH_FAILED` otherwise | `SESSION_REFRESH_FAILED` | error |
+
+  The module maps a group refusal to `PAM_PERM_DENIED` now, as it does every
+  `POLICY_DENIED`; it was `PAM_AUTH_ERR`. `refresh_session` changes behaviour as
+  well as spelling. A refresh grant that is gone ends the session and withdraws
+  its key and tokens, rather than leaving a session that fails the same way on
+  every refresh until it runs out. A transient provider failure leaves the
+  session exactly as it was. `TestEveryErrorCodeOnTheWireIsRegistered` reads the
+  broker, the IPC server and the C module, and fails on any code version 1
+  doesn't register.
 - **Request and reply fields take version 1's types and bounds (#179).**
   - **`metadata`** is a string-to-string map in both directions. The broker
     refuses a request whose metadata holds a number, bool, null or nested object

@@ -45,6 +45,13 @@ var (
 	ErrExpiredToken = errors.New("expired_token")
 )
 
+// ErrInvalidGrant is the provider refusing a refresh token outright (RFC 6749
+// §5.2): revoked, expired, or issued to someone else. The grant is dead, so the
+// session it was keeping alive is over. Every other refresh failure (an
+// unreachable provider, a 5xx, a reply that doesn't decode) might clear on the
+// next attempt, and leaves the session as it was (#306).
+var ErrInvalidGrant = errors.New("invalid_grant")
+
 // Polling interval bounds, in seconds. RFC 8628 §3.5 requires clients to wait at
 // least the interval the provider asks for, and to add slowDownIncrement to it on
 // each slow_down. The minimum also keeps time.NewTicker from panicking on a
@@ -779,6 +786,9 @@ func (p *OIDCProvider) RefreshToken(ctx context.Context, refreshTokenStr string)
 		return nil, err
 	}
 
+	if tokenResp.Error == "invalid_grant" {
+		return nil, fmt.Errorf("token refresh error: %w", ErrInvalidGrant)
+	}
 	if tokenResp.Error != "" {
 		return nil, fmt.Errorf("token refresh error: %s", tokenResp.Error)
 	}

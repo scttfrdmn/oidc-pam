@@ -18,8 +18,6 @@ func TestClientErrorMessageKnownCodes(t *testing.T) {
 		{"DEVICE_FLOW_FAILED", "Device authorization flow failed"},
 		{"SESSION_NOT_FOUND", "Session not found"},
 		{"SESSION_EXPIRED", "Session has expired"},
-		{"PROVIDER_NOT_FOUND", "Authentication provider not available"},
-		{"REFRESH_FAILED", "Token refresh failed"},
 	}
 
 	for _, tt := range tests {

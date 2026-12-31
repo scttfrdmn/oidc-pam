@@ -555,8 +555,14 @@ func TestBrokerRefreshSessionNoRefreshToken(t *testing.T) {
 	if resp.Success {
 		t.Fatal("Expected failure when no refresh token is available")
 	}
-	if resp.ErrorCode != "NO_REFRESH_TOKEN" {
-		t.Errorf("Expected NO_REFRESH_TOKEN error code, got %q", resp.ErrorCode)
+	// Nothing to exchange means the grant is gone, and with it the session
+	// (#306): SESSION_EXPIRED, and the session removed rather than left to fail
+	// the same way on every refresh until it runs out.
+	if resp.ErrorCode != "SESSION_EXPIRED" {
+		t.Errorf("Expected SESSION_EXPIRED error code, got %q", resp.ErrorCode)
+	}
+	if broker.getSession("no-refresh-token-session") != nil {
+		t.Error("a session with no refresh token survived a refresh that could not happen")
 	}
 }
 

@@ -148,8 +148,8 @@ func authenticated(sessionID string) map[string]interface{} {
 // "error" for everything else (internal/ipc's authStatus).
 func refusalStatus(errorCode string) string {
 	switch errorCode {
-	case "POLICY_DENIED", "NO_LOCAL_ACCOUNT", "ACCESS_DENIED", "IDENTITY_MISMATCH", "GROUP_DENIED",
-		"GROUP_NOT_ALLOWED", "DEVICE_NOT_TRUSTED", "PRIVILEGED_ACCOUNT_DENIED", "USERNAME_CLAIM_MISSING":
+	case "POLICY_DENIED", "NO_LOCAL_ACCOUNT", "ACCESS_DENIED", "IDENTITY_MISMATCH", "MAPPING_REFUSED",
+		"DEVICE_NOT_TRUSTED", "AUTHENTICATION_DENIED":
 		return "denied"
 	case "SESSION_EXPIRED":
 		return "expired"
@@ -300,7 +300,8 @@ func TestPerformAuthenticationDeniesOnTerminalPollErrors(t *testing.T) {
 	}{
 		{"ACCESS_DENIED", pam.PAMAuthError},
 		{"IDENTITY_MISMATCH", pam.PAMAuthError},
-		{"GROUP_DENIED", pam.PAMAuthError},
+		{"MAPPING_REFUSED", pam.PAMAuthError},
+		{"AUTHENTICATION_DENIED", pam.PAMAuthError},
 		{"SESSION_EXPIRED", pam.PAMAuthError},
 		{"FORBIDDEN", pam.PAMAuthError},
 		{"POLICY_DENIED", pam.PAMPermDenied},

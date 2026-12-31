@@ -153,18 +153,31 @@ type sessionOutcome struct {
 	errorMessage string
 }
 
-// The outcomes a device flow can end with. The three denials are decisions about
-// the identity — refused at the provider, mapped to a different account, short of
-// a required group — and are reported with status "denied". Running out of time is
-// "expired", and anything else is an internal failure whose detail stays off the
-// wire.
+// The outcomes a device flow can end with. The denials are decisions about the
+// identity, reported with status "denied": refused at the provider, mapped to a
+// different account, refused by policy, or a mapping that was refused. Running
+// out of time is "expired", and anything else is an internal failure whose detail
+// stays off the wire.
+//
+// The codes are protocol version 1's (oauth2-pam#149). The audit trail keeps the
+// finer reason (GROUP_DENIED against GROUP_NOT_ALLOWED, say, which point at
+// different config keys) and the wire carries it only in a fixed message, never
+// in anything the provider sent.
 var (
 	outcomeAccessDenied = sessionOutcome{"ACCESS_DENIED",
 		"the sign-in was declined at the identity provider"}
 	outcomeIdentityMismatch = sessionOutcome{"IDENTITY_MISMATCH",
 		"the identity that signed in does not match the requested account"}
-	outcomeGroupDenied = sessionOutcome{"GROUP_DENIED",
+	outcomeGroupDenied = sessionOutcome{"POLICY_DENIED",
 		"the identity is not in a group this login requires"}
+	outcomeGroupNotAllowed = sessionOutcome{"POLICY_DENIED",
+		"the identity is in none of the groups or roles this host allows"}
+	outcomePrivilegedAccount = sessionOutcome{"MAPPING_REFUSED",
+		"an identity provider login may not become a privileged local account"}
+	outcomeUsernameClaimMissing = sessionOutcome{"MAPPING_REFUSED",
+		"the identity provider did not send the claim this host maps accounts from"}
+	outcomeDeviceNotTrusted = sessionOutcome{"DEVICE_NOT_TRUSTED",
+		"this login requires a hardware-backed sign-in method"}
 	outcomeExpired = sessionOutcome{"SESSION_EXPIRED",
 		"the device code expired before the sign-in was completed"}
 	outcomeFailed = sessionOutcome{"AUTHENTICATION_FAILED",
@@ -988,22 +1001,53 @@ func (b *Broker) RefreshSession(sessionID, userID string) (*AuthResponse, error)
 		return b.createSuccessResponse(session), nil
 	}
 
-	// Refresh the session
+	// Exchange the refresh token. Protocol version 1 allows this as a broker's
+	// own policy, and splits its failures by whether the session is over (#306,
+	// oauth2-pam#149). A provider that is no longer configured is an error. A
+	// grant that is gone, because there is no refresh token or the provider
+	// refused it outright, ends the session: it is expired, removed, and its key
+	// and tokens withdrawn. Anything that might clear on its own (an unreachable
+	// provider, a reply that doesn't decode, a token that couldn't be stored)
+	// leaves the session exactly as it was, to run out the life it already has.
+	// A short provider outage must not end every session that refreshed during
+	// it.
+	//
+	// The exchange can only extend the session or end it. Nothing it returns
+	// changes the user, the groups or anything else the login was decided on.
 	provider := b.providers[session.Provider]
 	if provider == nil {
 		return &AuthResponse{
 			Success:      false,
-			ErrorCode:    "PROVIDER_NOT_FOUND",
-			ErrorMessage: "Authentication provider not found",
+			ErrorCode:    "NO_PROVIDER",
+			ErrorMessage: "the provider this session signed in with is no longer configured",
 		}, nil
 	}
 
-	if session.TokenID == "" {
+	grantGone := func(reason string) *AuthResponse {
+		log.Warn().
+			Str("session_id", sessionID).
+			Str("reason", reason).
+			Msg("Ending a session whose refresh grant is gone")
+		b.auditLogger.LogAuthEvent(security.AuditEvent{
+			EventType:    "token_refresh_failed",
+			UserID:       session.UserID,
+			SessionID:    sessionID,
+			Provider:     session.Provider,
+			Success:      false,
+			ErrorCode:    "SESSION_EXPIRED",
+			ErrorMessage: reason,
+			Timestamp:    time.Now(),
+		})
+		b.withdrawSession(session, "session_expired")
 		return &AuthResponse{
 			Success:      false,
-			ErrorCode:    "NO_REFRESH_TOKEN",
-			ErrorMessage: "No refresh token available for this session",
-		}, nil
+			ErrorCode:    "SESSION_EXPIRED",
+			ErrorMessage: "the session can no longer be refreshed and must be re-authenticated",
+		}
+	}
+
+	if session.TokenID == "" {
+		return grantGone("the session has no stored token to refresh"), nil
 	}
 
 	// The refresh token lives encrypted in the token store; decrypt it only for
@@ -1013,42 +1057,35 @@ func (b *Broker) RefreshSession(sessionID, userID string) (*AuthResponse, error)
 	// at.
 	storedToken, err := b.tokenManager.GetToken(session.TokenID, session.UserID)
 	if err != nil {
-		log.Warn().
-			Err(err).
-			Str("session_id", sessionID).
-			Msg("Session has no usable stored token; cannot refresh")
-		return &AuthResponse{
-			Success:      false,
-			ErrorCode:    "NO_REFRESH_TOKEN",
-			ErrorMessage: "No refresh token available for this session",
-		}, nil
+		return grantGone("the session's stored token is no longer usable: " + err.Error()), nil
 	}
 	if storedToken.RefreshToken == "" {
-		return &AuthResponse{
-			Success:      false,
-			ErrorCode:    "NO_REFRESH_TOKEN",
-			ErrorMessage: "No refresh token available for this session",
-		}, nil
+		return grantGone("the provider issued no refresh token for this session"), nil
 	}
 
 	refreshCtx, refreshCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer refreshCancel()
 
 	newToken, err := provider.RefreshToken(refreshCtx, storedToken.RefreshToken)
+	if errors.Is(err, ErrInvalidGrant) {
+		return grantGone("the provider refused the refresh token: " + err.Error()), nil
+	}
 	if err != nil {
 		b.auditLogger.LogAuthEvent(security.AuditEvent{
 			EventType:    "token_refresh_failed",
 			UserID:       session.UserID,
 			SessionID:    sessionID,
+			Provider:     session.Provider,
 			Success:      false,
+			ErrorCode:    "SESSION_REFRESH_FAILED",
 			ErrorMessage: err.Error(),
 			Timestamp:    time.Now(),
 		})
 
 		return &AuthResponse{
 			Success:      false,
-			ErrorCode:    "REFRESH_FAILED",
-			ErrorMessage: sanitizeErrorForClient(err),
+			ErrorCode:    "SESSION_REFRESH_FAILED",
+			ErrorMessage: "the provider could not refresh the session; it is unchanged",
 		}, nil
 	}
 
@@ -1063,8 +1100,8 @@ func (b *Broker) RefreshSession(sessionID, userID string) (*AuthResponse, error)
 			Msg("Failed to store refreshed token")
 		return &AuthResponse{
 			Success:      false,
-			ErrorCode:    "REFRESH_FAILED",
-			ErrorMessage: "Failed to store refreshed token",
+			ErrorCode:    "SESSION_REFRESH_FAILED",
+			ErrorMessage: "the refreshed token could not be stored; the session is unchanged",
 		}, nil
 	}
 
@@ -2903,8 +2940,9 @@ func pollFailureOutcome(err error) sessionOutcome {
 }
 
 // identityOutcome is what a client polling a login is told when the identity that
-// signed in was refused. code is one of the codes the identity and group checks
-// already audit with, so the wire and the audit trail agree on what happened.
+// signed in was refused. code is the audit code the identity and group checks
+// recorded the refusal under; the answer is the protocol's code for the same
+// refusal, with the audit code's reason as a fixed message.
 func identityOutcome(code string) sessionOutcome {
 	switch code {
 	case "IDENTITY_MISMATCH":
@@ -2912,13 +2950,13 @@ func identityOutcome(code string) sessionOutcome {
 	case "GROUP_DENIED":
 		return outcomeGroupDenied
 	case "GROUP_NOT_ALLOWED":
-		return sessionOutcome{code, "the identity is in none of the groups or roles this host allows"}
+		return outcomeGroupNotAllowed
 	case "PRIVILEGED_ACCOUNT_DENIED":
-		return sessionOutcome{code, "an identity provider login may not become a privileged local account"}
+		return outcomePrivilegedAccount
 	case "USERNAME_CLAIM_MISSING":
-		return sessionOutcome{code, "the identity provider did not send the claim this host maps accounts from"}
+		return outcomeUsernameClaimMissing
 	case "DEVICE_NOT_TRUSTED":
-		return sessionOutcome{code, "this login requires a hardware-backed sign-in method"}
+		return outcomeDeviceNotTrusted
 	default:
 		return outcomeFailed
 	}

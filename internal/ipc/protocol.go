@@ -35,27 +35,68 @@ func requestProtocolVersionSupported(version int) bool {
 	return version == 0 || version == ProtocolVersion
 }
 
-// deniedErrorCodes are the refusals that are decisions about the identity
-// presenting itself, which is what version 1 reserves status "denied" for. Every
-// other failure — capacity, rate limits, a session verb aimed at someone else's
-// session, an internal error — is status "error": a capacity refusal in particular
-// is a statement about the broker's load, not a judgement about the user.
-//
-// The first three are how a device flow ends when the identity is refused, and
-// reach the wire through check_session's grace period (#179): declined at the
-// provider, signed in as a different account, short of a required group. They are
-// the three things the contract's "denied" row lists, and are oidc-pam's spellings
-// until the contract registers its own.
-var deniedErrorCodes = map[string]bool{
+// registeredErrorCodes is protocol version 1's error-code registry: every code
+// oauth2-pam's docs/wire-protocol.md defines, as of oauth2-pam#149. A code the
+// broker puts on the wire must be in it or in dialectErrorCodes, which
+// TestEveryErrorCodeOnTheWireIsRegistered checks against the source. A new code
+// is registered upstream first and adopted here after (#179).
+var registeredErrorCodes = map[string]bool{
+	"INVALID_REQUEST":           true,
+	"INVALID_REQUEST_TYPE":      true,
+	"UNSUPPORTED_PROTOCOL":      true,
+	"PEER_REFUSED":              true,
+	"NO_PROVIDER":               true,
+	"DEVICE_FLOW_FAILED":        true,
+	"SESSION_NOT_FOUND":         true,
+	"SESSION_EXPIRED":           true,
+	"SESSION_NOT_ACTIVE":        true,
+	"SESSION_LIMIT_REACHED":     true,
+	"AUTH_LIMIT_REACHED":        true,
+	"SOURCE_AUTH_LIMIT_REACHED": true,
+	"SERVER_BUSY":               true,
+	"RATE_LIMITED":              true,
+	"AUTHENTICATION_FAILED":     true,
+	"SESSION_CHECK_FAILED":      true,
+	"SESSION_REFRESH_FAILED":    true,
+	"SESSION_REVOCATION_FAILED": true,
+	"RESPONSE_TOO_LARGE":        true,
 	"ACCESS_DENIED":             true,
 	"IDENTITY_MISMATCH":         true,
-	"GROUP_DENIED":              true,
+	"MAPPING_REFUSED":           true,
 	"POLICY_DENIED":             true,
-	"NO_LOCAL_ACCOUNT":          true,
 	"DEVICE_NOT_TRUSTED":        true,
-	"GROUP_NOT_ALLOWED":         true,
-	"PRIVILEGED_ACCOUNT_DENIED": true,
-	"USERNAME_CLAIM_MISSING":    true,
+	"NO_LOCAL_ACCOUNT":          true,
+	"AUTHENTICATION_DENIED":     true,
+	"FORBIDDEN":                 true,
+}
+
+// dialectErrorCodes are codes only oidc-pam's own tooling reads, which version 1
+// allows without registration. They come back from the admin request types
+// (status, sessions_list, keys_list), which the spec reserves for this broker and
+// which are gated exactly like the session verbs: root peers only.
+var dialectErrorCodes = map[string]bool{
+	"KEY_LIST_FAILED": true,
+}
+
+// deniedErrorCodes are the refusals that are decisions about the identity
+// presenting itself, which is what version 1 reserves status "denied" for. Every
+// other failure (capacity, rate limits, a session verb aimed at someone else's
+// session, an internal error) is status "error". A capacity refusal in particular
+// is a statement about the broker's load, not a judgement about the user.
+//
+// ACCESS_DENIED, IDENTITY_MISMATCH, MAPPING_REFUSED and most POLICY_DENIEDs are
+// how a device flow ends when the identity is refused, and reach the wire through
+// check_session's grace period (#179). AUTHENTICATION_DENIED is the generic denial
+// version 1 registers. This broker doesn't send it, but a reply carrying it is a
+// denial all the same.
+var deniedErrorCodes = map[string]bool{
+	"ACCESS_DENIED":         true,
+	"IDENTITY_MISMATCH":     true,
+	"MAPPING_REFUSED":       true,
+	"POLICY_DENIED":         true,
+	"NO_LOCAL_ACCOUNT":      true,
+	"DEVICE_NOT_TRUSTED":    true,
+	"AUTHENTICATION_DENIED": true,
 }
 
 // authStatus maps the broker's answer for an authenticate, check_session or
