@@ -88,6 +88,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **A session that ends on a poll or a refresh takes its SSH key with it
+  (#307).** When `check_session` or `refresh_session` found a session expired,
+  past `max_session_duration`, or no longer allowed by policy, the broker
+  dropped the session and kept everything it had issued. The key stayed in
+  `authorized_keys` until the broker restarted, and the stored tokens stayed
+  until they expired. For a policy refusal (#215) that meant the user kept SSH
+  access until the key's `expiry-time=`, after the broker had told the client
+  the session was over. All four paths now remove the key, delete the key pair,
+  revoke the stored tokens, and audit the ending.
 - **The module grants a login only on `success: true` *and* `status: "authorized"`,
   and only when the reply's `user_id` is the account being logged into (#146,
   #179).** It no longer reads `requires_device` at all. That field took three fixes
