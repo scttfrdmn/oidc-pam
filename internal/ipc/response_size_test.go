@@ -66,7 +66,7 @@ func TestResponseSizeMatchesTheModulesBuffer(t *testing.T) {
 func worstCaseDeviceResponse(t *testing.T, urlLen int, withQR bool) *Response {
 	t.Helper()
 
-	// 64 is the cap validateDeviceAuthLengths enforces on the user code in
+	// 64 is the cap validateDeviceAuthResponse enforces on the user code in
 	// pkg/auth/device_flow.go. It is not exported; a change there that this does
 	// not follow shows up as a failure here, which is the intent.
 	prefix := "https://idp.example.com/device?user_code="
@@ -151,19 +151,25 @@ func TestDeviceInstructionsDropTheQRArtWhenTheResponseWouldNotFit(t *testing.T) 
 	}
 
 	// The worst case the broker's own validation permits fits with the art, so
-	// something else has to push this response over: group membership, which is the
-	// one field in a response nothing bounds — it is whatever the IdP put in the
-	// token. (A response that overflows even without the art is writeResponse's
-	// problem, and it sends a parseable RESPONSE_TOO_LARGE rather than a prefix.)
-	for {
+	// something else has to push this response over. It used to be group
+	// membership, but groups now have a budget of their own (#230), so this grows
+	// reply metadata instead, standing in for whatever field next turns out to be
+	// unbounded. The drop is the defence against that field, whichever it is. (A
+	// response that overflows even without the art is writeResponse's problem, and
+	// it sends a parseable RESPONSE_TOO_LARGE rather than a prefix.)
+	response.Metadata = map[string]string{}
+	for i := 0; ; i++ {
 		probe := *response
 		probe.QRCode = qrCode
 		if !fitsModuleBuffer(&probe) {
 			break
 		}
-		response.Groups = append(response.Groups, fmt.Sprintf("research-computing-group-%03d", len(response.Groups)))
+		if i == 1000 {
+			t.Fatal("the response never outgrew the module's buffer; nothing is pushing it over")
+		}
+		response.Metadata[fmt.Sprintf("extension-%03d", i)] = strings.Repeat("x", 64)
 	}
-	t.Logf("overflowed the module's %d-byte buffer at %d group memberships", maxResponseSize, len(response.Groups))
+	t.Logf("overflowed the module's %d-byte buffer at %d metadata entries", maxResponseSize, len(response.Metadata))
 
 	(&Server{}).setDeviceInstructions(response, "ssh", qrCode)
 

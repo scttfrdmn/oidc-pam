@@ -110,6 +110,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Replies keep provider-chosen fields inside protocol v1's budgets, and
+  free of control characters (#230).**
+  - **Groups and email.** An identity in a few hundred groups made the
+    authorized reply bigger than the module's buffer. The broker sent
+    `RESPONSE_TOO_LARGE` in its place, while the session behind it stayed
+    authorized with its key installed. `groups` is now held to 64 entries and
+    3072 encoded bytes, and is dropped whole with `metadata.groups_omitted:
+    "true"` when it doesn't fit. `email` is cut at 320 encoded bytes. Both have
+    C0, DEL, C1, U+2028 and U+2029 removed. These are the figures and character
+    set oauth2-pam's broker uses.
+  - **Device prompts.** A device authorization response whose
+    `verification_uri`, `verification_uri_complete` or `user_code` contains one
+    of those characters is now refused. Those strings go to the user's terminal
+    as they are, so a control character in one was an escape sequence the
+    provider could send that terminal.
 - **A session that ends on a poll or a refresh takes its SSH key with it
   (#307).** When `check_session` or `refresh_session` found a session expired,
   past `max_session_duration`, or no longer allowed by policy, the broker

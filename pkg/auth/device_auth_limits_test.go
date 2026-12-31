@@ -116,3 +116,53 @@ func TestStartDeviceFlowAcceptsStringsAtTheLimit(t *testing.T) {
 		t.Errorf("device URL = %q, want the complete verification URI unchanged", flow.DeviceURL)
 	}
 }
+
+// #230: the verification URI and user code go to the user's terminal as they are,
+// in the instructions and the prompt. A control character in either is an escape
+// sequence the provider gets to send that terminal. C1 is included on purpose:
+// U+009B is CSI to a terminal decoding UTF-8, and encoding/json doesn't escape it.
+func TestStartDeviceFlowRejectsControlCharactersInProviderStrings(t *testing.T) {
+	valid := DeviceAuthResponse{
+		DeviceCode:      "device-code",
+		UserCode:        "WDJB-MJHT",
+		VerificationURI: "https://idp.example.com/device",
+		ExpiresIn:       600,
+		Interval:        5,
+	}
+
+	tests := []struct {
+		name     string
+		mutate   func(*DeviceAuthResponse)
+		wantText string
+	}{
+		{"an escape in user_code", func(r *DeviceAuthResponse) { r.UserCode = "WDJB\x1b[2J" }, "user_code"},
+		{"CSI in user_code", func(r *DeviceAuthResponse) { r.UserCode = "WDJB\u009b2J" }, "user_code"},
+		{"a newline in verification_uri", func(r *DeviceAuthResponse) {
+			r.VerificationURI = "https://idp.example.com/device\nVisit https://evil.example/"
+		}, "verification_uri"},
+		{"a line separator in verification_uri_complete", func(r *DeviceAuthResponse) {
+			r.VerificationURIComplete = "https://idp.example.com/device?code=WDJB\u2028MJHT"
+		}, "verification_uri_complete"},
+		{"DEL in user_code", func(r *DeviceAuthResponse) { r.UserCode = "WDJB\x7fMJHT" }, "user_code"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp := valid
+			tt.mutate(&resp)
+
+			if _, err := startDeviceFlowAgainst(t, resp); err == nil {
+				t.Fatalf("StartDeviceFlow accepted a %s with a control character in it", tt.wantText)
+			} else if !strings.Contains(err.Error(), tt.wantText) {
+				t.Errorf("error does not name the offending field %q: %v", tt.wantText, err)
+			}
+		})
+	}
+
+	// Non-ASCII that is not a control character is a real provider's business.
+	resp := valid
+	resp.UserCode = "ÄÖÜ-ßØÆ"
+	if _, err := startDeviceFlowAgainst(t, resp); err != nil {
+		t.Errorf("a printable non-ASCII user code was refused: %v", err)
+	}
+}
