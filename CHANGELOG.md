@@ -100,6 +100,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   answers `UNSUPPORTED_PROTOCOL` and does no work, and the module and
   `brokerclient` treat such a reply as a transport failure rather than reading
   its fields. A reply's `user_id` is now populated only when it is `authorized`.
+- **Go 1.27.5 and go-jose 4.1.9 (#304).** go-jose 4.1.4 could be crashed or
+  stalled by a hostile JWK set or deeply nested JSON (GO-2026-6810, -6812,
+  -6813). The broker parses every provider's keys and ID tokens with go-jose,
+  so whoever can answer for a configured provider could take logins down. Go
+  1.27.3 carries six `net/http` and `encoding/json` advisories, all fixed in
+  1.27.5. govulncheck moves to v1.11.0 to keep up with the toolchain (#261).
+  The same change takes go-oidc 3.22.0, x/crypto 0.62.0, x/sys 0.51.0,
+  x/oauth2 0.38.0, codeql-action 4.39.3 and cosign-installer 4.1.3.
 
 ### Fixed
 
