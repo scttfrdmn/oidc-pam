@@ -1277,51 +1277,34 @@ func (b *Broker) denyIfPolicyNoLongerAllows(session *Session) *AuthResponse {
 	}
 }
 
-// RevokeSession revokes an authentication session.
-// userID must match the session owner — cross-user revocation is rejected.
+// ErrSessionNotFound and ErrSessionForbidden are why RevokeSession refused, for
+// the IPC layer to answer with the codes the wire contract gives them:
+// SESSION_NOT_FOUND and FORBIDDEN, the same answers check_session gives for the
+// same two conditions (#231).
+var (
+	ErrSessionNotFound  = errors.New("session not found")
+	ErrSessionForbidden = errors.New("session does not belong to requesting user")
+)
+
+// RevokeSession ends a session at its owner's request — the PAM module sends it
+// when the login closes (#231) — and withdraws what the session was granted.
+// userID must match the session owner; cross-user revocation is refused and
+// audited.
 func (b *Broker) RevokeSession(sessionID, userID string) error {
 	session := b.getSession(sessionID)
 	if session == nil {
-		return fmt.Errorf("session not found")
+		return ErrSessionNotFound
 	}
 
 	if session.UserID != userID {
 		b.auditCrossUserAttempt("revoke_session", sessionID, userID, session.UserID)
-		return fmt.Errorf("session does not belong to requesting user")
+		return ErrSessionForbidden
 	}
 
-	// Revoke SSH key if present
-	if session.SSHKeyID != "" {
-		if err := b.revokeSSHKey(session); err != nil {
-			log.Error().
-				Err(err).
-				Str("session_id", sessionID).
-				Str("ssh_key_id", session.SSHKeyID).
-				Msg("Failed to revoke SSH key")
-		}
-	}
-
-	// Destroy the session's stored tokens. Dropping the session alone would leave
-	// its access and refresh tokens in the store until the 5-minute sweep, and a
-	// refresh token outlives the session it was issued for.
-	if err := b.tokenManager.RevokeSessionTokens(sessionID); err != nil {
-		log.Error().
-			Err(err).
-			Str("session_id", sessionID).
-			Msg("Failed to revoke stored tokens for session")
-	}
-
-	// Remove session
-	b.removeSession(sessionID)
-
-	// Audit log
-	b.auditLogger.LogAuthEvent(security.AuditEvent{
-		EventType: "session_revoked",
-		UserID:    session.UserID,
-		SessionID: sessionID,
-		Success:   true,
-		Timestamp: time.Now(),
-	})
+	// withdrawSession takes the session out of the store before it touches the key,
+	// so nothing can extend it while it is being withdrawn (#307). This used to
+	// revoke the key first and remove the session last.
+	b.withdrawSession(session, "session_revoked")
 
 	return nil
 }
@@ -1463,18 +1446,19 @@ func (b *Broker) sessionExpiry(createdAt, now time.Time, maxDuration time.Durati
 	return expiry
 }
 
-func (b *Broker) removeSession(sessionID string) {
+func (b *Broker) removeSession(sessionID string) bool {
 	b.sessionMutex.Lock()
 	defer b.sessionMutex.Unlock()
 	session, ok := b.sessions[sessionID]
 	if !ok {
-		return
+		return false
 	}
 	if session.IsActive && b.metrics != nil {
 		b.metrics.ActiveSessions.Dec()
 	}
 	delete(b.sessions, sessionID)
 	stopPendingFlow(session)
+	return true
 }
 
 // withdrawSession ends an authorized session and withdraws what it was granted:
@@ -1491,7 +1475,12 @@ func (b *Broker) removeSession(sessionID string) {
 // expiry-time=: the session disappeared without the revocation its disappearing
 // implied.
 func (b *Broker) withdrawSession(session *Session, event string) {
-	b.removeSession(session.ID)
+	// Whoever removes the session withdraws it, once. Two requests that both found
+	// it — a logout racing the expiry check, say — would otherwise both revoke the
+	// key and both audit the session's end.
+	if !b.removeSession(session.ID) {
+		return
+	}
 
 	if session.SSHKeyID != "" {
 		if err := b.revokeSSHKey(session); err != nil {

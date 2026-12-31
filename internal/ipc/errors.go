@@ -27,6 +27,8 @@ func clientErrorMessage(code string) string {
 		return "Session not found"
 	case "SESSION_EXPIRED":
 		return "Session has expired"
+	case "FORBIDDEN":
+		return "session does not belong to requesting user"
 	case "RATE_LIMITED":
 		return "Too many requests, please try again later"
 	case "SERVER_BUSY":

@@ -180,22 +180,9 @@ func (p *pamHandle) close() {
 // parsing is part of what is exercised rather than being bypassed the way
 // performAuthentication bypasses it.
 func smAuthenticate(p *pamHandle, args []string) pam.PAMResultCode {
-	argv := make([]*C.char, len(args))
-	for i, a := range args {
-		argv[i] = C.CString(a)
-	}
-	defer func() {
-		for _, arg := range argv {
-			C.free(unsafe.Pointer(arg)) // #nosec G103 -- cgo: freeing a C.CString allocation
-		}
-	}()
-
-	var argvPtr **C.char
-	if len(argv) > 0 {
-		argvPtr = (**C.char)(unsafe.Pointer(&argv[0])) // #nosec G103 -- cgo: passing the address of Go-allocated memory to C
-	}
-
-	return pam.PAMResultCode(C.pam_sm_authenticate(p.h, 0, C.int(len(args)), argvPtr))
+	argv, argc, free := cArgv(args)
+	defer free()
+	return pam.PAMResultCode(C.pam_sm_authenticate(p.h, 0, argc, argv))
 }
 
 // debugLoggingEnabled reports whether the module is currently logging at
@@ -296,4 +283,91 @@ func logSafe(s *string, dstlen int) string {
 	buf := (*C.char)(C.malloc(C.size_t(dstlen)))
 	defer C.free(unsafe.Pointer(buf)) // #nosec G103 -- cgo: freeing a C.malloc allocation
 	return C.GoString(C.log_safe(cs, buf, C.size_t(dstlen)))
+}
+
+// The PAM result codes and setcred flags the session phase uses (#231), named
+// from the headers so they cannot drift. pkg/pam spells out only the codes the
+// broker client returns.
+const (
+	pamSessionErr   = pam.PAMResultCode(C.PAM_SESSION_ERR)
+	pamCredUnavail  = pam.PAMResultCode(C.PAM_CRED_UNAVAIL)
+	pamCredExpired  = pam.PAMResultCode(C.PAM_CRED_EXPIRED)
+	pamCredErr      = pam.PAMResultCode(C.PAM_CRED_ERR)
+	pamEstablish    = int(C.PAM_ESTABLISH_CRED)
+	pamDeleteCred   = int(C.PAM_DELETE_CRED)
+	pamReinitialize = int(C.PAM_REINITIALIZE_CRED)
+	pamRefreshCred  = int(C.PAM_REFRESH_CRED)
+	pamSilent       = int(C.PAM_SILENT)
+)
+
+// cArgv copies args into C strings for a pam_sm_* call; call the returned
+// function to free them.
+func cArgv(args []string) (**C.char, C.int, func()) {
+	argv := make([]*C.char, len(args))
+	for i, a := range args {
+		argv[i] = C.CString(a)
+	}
+	free := func() {
+		for _, arg := range argv {
+			C.free(unsafe.Pointer(arg)) // #nosec G103 -- cgo: freeing a C.CString allocation
+		}
+	}
+	var argvPtr **C.char
+	if len(argv) > 0 {
+		argvPtr = (**C.char)(unsafe.Pointer(&argv[0])) // #nosec G103 -- cgo: passing the address of Go-allocated memory to C
+	}
+	return argvPtr, C.int(len(args)), free
+}
+
+// smSetcred, smOpenSession and smCloseSession drive the module's later phases
+// directly, as smAuthenticate drives the auth phase.
+func smSetcred(p *pamHandle, flags int, args []string) pam.PAMResultCode {
+	argv, argc, free := cArgv(args)
+	defer free()
+	return pam.PAMResultCode(C.pam_sm_setcred(p.h, C.int(flags), argc, argv))
+}
+
+func smOpenSession(p *pamHandle, args []string) pam.PAMResultCode {
+	argv, argc, free := cArgv(args)
+	defer free()
+	return pam.PAMResultCode(C.pam_sm_open_session(p.h, 0, argc, argv))
+}
+
+func smCloseSession(p *pamHandle, args []string) pam.PAMResultCode {
+	argv, argc, free := cArgv(args)
+	defer free()
+	return pam.PAMResultCode(C.pam_sm_close_session(p.h, 0, argc, argv))
+}
+
+// getenv reads a variable from the handle's PAM environment — the one sshd
+// copies into the user's shell.
+func (p *pamHandle) getenv(name string) (string, bool) {
+	cName := C.CString(name)
+	defer C.free(unsafe.Pointer(cName)) // #nosec G103 -- cgo: freeing a C.CString allocation
+	v := C.pam_getenv(p.h, cName)
+	if v == nil {
+		return "", false
+	}
+	return C.GoString(v), true
+}
+
+// putenv sets ("NAME=value") or deletes ("NAME") a PAM environment variable.
+func (p *pamHandle) putenv(nameValue string) pam.PAMResultCode {
+	cNameValue := C.CString(nameValue)
+	defer C.free(unsafe.Pointer(cNameValue)) // #nosec G103 -- cgo: freeing a C.CString allocation
+	return pam.PAMResultCode(C.pam_putenv(p.h, cNameValue))
+}
+
+// revokeBrokerSession runs the module's revocation request and its reading of
+// the reply.
+func revokeBrokerSession(socketPath, sessionID, username string) pam.PAMResultCode {
+	cSocketPath := C.CString(socketPath)
+	cSessionID := C.CString(sessionID)
+	cUsername := C.CString(username)
+	defer func() {
+		C.free(unsafe.Pointer(cSocketPath)) // #nosec G103 -- cgo: freeing a C.CString allocation
+		C.free(unsafe.Pointer(cSessionID))  // #nosec G103 -- cgo: freeing a C.CString allocation
+		C.free(unsafe.Pointer(cUsername))   // #nosec G103 -- cgo: freeing a C.CString allocation
+	}()
+	return pam.PAMResultCode(C.revoke_broker_session(cSocketPath, cSessionID, cUsername))
 }

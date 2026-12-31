@@ -116,6 +116,9 @@ for name in "${cases[@]}"; do
         # then fail at connect() rather than at open() — a different code path
         # from the one this case is about.
         "${COMPOSE[@]}" exec -T client rm -f "${SOCKET}"
+        # A refusal case, so it must not run under a stack a previous case left
+        # behind: pam-sshd-fallthrough admits what the provider refuses.
+        "${COMPOSE[@]}" exec -T client cp /harness/pam-sshd /etc/pam.d/sshd
     else
         say "case ${name}"
         "${COMPOSE[@]}" restart broker >/dev/null 2>&1

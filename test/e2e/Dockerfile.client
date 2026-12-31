@@ -75,6 +75,8 @@ RUN useradd --create-home --shell /bin/bash --password '*' --uid 1001 alice \
 COPY test/e2e/sshd_config.d/oidc-pam.conf /etc/ssh/sshd_config.d/oidc-pam.conf
 COPY test/e2e/pam-sshd /etc/pam.d/sshd
 COPY test/e2e/pam-sshd-account-deny /harness/pam-sshd-account-deny
+COPY test/e2e/pam-sshd-fallthrough /harness/pam-sshd-fallthrough
+COPY test/e2e/pam-env-marker.conf /harness/pam-env-marker.conf
 COPY test/e2e/pam-sshd /harness/pam-sshd
 COPY test/e2e/cases.sh /harness/cases.sh
 COPY test/e2e/entrypoint.sh /harness/entrypoint.sh

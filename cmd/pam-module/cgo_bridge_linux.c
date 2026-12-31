@@ -25,6 +25,20 @@
 // for it.
 #define RESPONSE_READ_TIMEOUT_MS 30000
 
+// The read budget for a broker reply at session close (#231). Short, because
+// nothing waits on the answer except a disconnect: sshd closes the session as the
+// connection goes away, and a stalled broker must not hold that up for the 30 s an
+// authentication can afford. The key still expires on its own if the revocation
+// does not arrive.
+#define TEARDOWN_READ_TIMEOUT_MS 5000
+
+// Where the auth phase leaves the broker session for the session phase; see
+// record_session. The PAM data item is the one the module trusts. The PAM
+// environment variable is only the courier sshd needs, and is deleted as soon as
+// a later phase has taken the value from it.
+#define SESSION_DATA_NAME "pam_oidc_session_id"
+#define SESSION_ENV_NAME "PAM_OIDC_SESSION_ID"
+
 // The most of one untrusted string a log line carries; see log_safe. A field is a
 // status, a code, an account or a session ID, and a message is error_message.
 #define LOG_FIELD_LEN 256
@@ -386,24 +400,26 @@ int send_auth_request(int sock, const char *username, const char *service, const
 // user_id is required as well as session_id: Broker.CheckSession rejects a
 // session whose owner does not match the requesting user with FORBIDDEN, so
 // omitting it would make every poll fail.
-int send_check_session_request(int sock, const char *session_id, const char *username) {
+// Send one of the session verbs. check_session and revoke_session carry the same
+// two fields: the session the broker handed out, and the account it belongs to.
+static int send_session_request(int sock, const char *type, const char *session_id, const char *username) {
     json_object *request = json_object_new_object();
 
     json_object_object_add(request, "protocol_version", json_object_new_int(PROTOCOL_VERSION));
-    json_object_object_add(request, "type", json_object_new_string("check_session"));
+    json_object_object_add(request, "type", json_object_new_string(type));
     json_object_object_add(request, "session_id", json_object_new_string(session_id));
     json_object_object_add(request, "user_id", json_object_new_string(username));
 
     const char *request_str = json_object_to_json_string(request);
     size_t request_len = strlen(request_str);
 
-    log_pam_message(LOG_DEBUG, "Sending session check request: %s", SAFE_LEN(request_str, LOG_REQUEST_LEN));
+    log_pam_message(LOG_DEBUG, "Sending %s request: %s", type, SAFE_LEN(request_str, LOG_REQUEST_LEN));
 
     ssize_t total_sent = 0;
     while (total_sent < (ssize_t)request_len) {
         ssize_t sent = send(sock, request_str + total_sent, request_len - total_sent, 0);
         if (sent == -1) {
-            log_pam_message(LOG_ERR, "Failed to send session check request: %s", strerror(errno));
+            log_pam_message(LOG_ERR, "Failed to send %s request: %s", type, strerror(errno));
             json_object_put(request);
             return -1;
         }
@@ -412,6 +428,10 @@ int send_check_session_request(int sock, const char *session_id, const char *use
 
     json_object_put(request);
     return 0;
+}
+
+int send_check_session_request(int sock, const char *session_id, const char *username) {
+    return send_session_request(sock, "check_session", session_id, username);
 }
 
 // Milliseconds on a monotonic clock. The same clock as monotonic_seconds() below,
@@ -1130,6 +1150,7 @@ int perform_authentication(pam_handle_t *pamh, const char *socket_path, const ch
     if (result != BROKER_PENDING) {
         if (result == PAM_SUCCESS) {
             log_pam_message(LOG_INFO, "Authentication successful for user: %s", SAFE(username));
+            record_session(pamh, json_get_string(response_obj, "session_id"));
         }
         json_object_put(response_obj);
         return result;
@@ -1195,6 +1216,7 @@ int perform_authentication(pam_handle_t *pamh, const char *socket_path, const ch
         } else if (result != BROKER_PENDING) {
             if (result == PAM_SUCCESS) {
                 log_pam_message(LOG_INFO, "Device authorization completed for user: %s", SAFE(username));
+                record_session(pamh, session_id);
             }
             return result;
         }
@@ -1205,6 +1227,287 @@ int perform_authentication(pam_handle_t *pamh, const char *socket_path, const ch
             return PAM_AUTH_ERR;
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// The session phase (#231).
+//
+// A login's SSH key belongs to the broker session that authorized it, so when
+// the login ends the module asks the broker to retire that session with the v1
+// revoke_session verb, which withdraws the key and the tokens and audits
+// session_revoked. Before this, pam_sm_close_session and pam_sm_setcred did
+// nothing and reported success, and a logged-out user's key stayed valid until
+// it expired.
+//
+// The difficulty is getting the session ID from the auth phase to the session
+// phase. pam_set_data is the right place for it and is enough for login, su and
+// sudo, which run every phase in one process. sshd is not: it runs
+// keyboard-interactive authentication in a forked child, and opens and closes
+// the session in the monitor, whose PAM handle never saw the child's data. What
+// sshd does carry back from that child is the PAM environment, which it imports
+// into the monitor's handle with pam_putenv. So the auth phase leaves the ID in
+// both places, and the first later phase on the monitor's side — setcred, or
+// open_session for an application that never calls setcred — moves it into PAM
+// data and deletes the variable. That has to happen before the application
+// builds the user's environment, because sshd copies the PAM environment into
+// the shell. sshd, login, su and sudo all build it after setcred and
+// open_session, either of which takes the variable.
+//
+// Only the ID this login stored is ever revoked. Nothing here looks a session up
+// by account, and the broker refuses to revoke a session for any account but its
+// owner.
+// ---------------------------------------------------------------------------
+
+// A session ID as the module will hand it on: printable ASCII with no spaces,
+// within the protocol's 128 bytes. The broker's are 64 hex digits. This is about
+// the courier, not the broker — the value goes into a PAM environment variable,
+// where a newline or a control character would be trouble for whatever reads it.
+static int valid_session_id(const char *id) {
+    size_t len;
+
+    if (id == NULL) {
+        return 0;
+    }
+    len = strlen(id);
+    if (len == 0 || len >= MAX_SESSION_ID_SIZE) {
+        return 0;
+    }
+    for (size_t i = 0; i < len; i++) {
+        if (id[i] < 0x21 || id[i] > 0x7e) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void free_session_data(pam_handle_t *pamh, void *data, int error_status) {
+    (void)pamh;
+    (void)error_status;
+    free(data);
+}
+
+// Delete the courier variable. pam_putenv with a bare name deletes it, and
+// answers PAM_BAD_ITEM when there is nothing to delete, which is not a failure
+// here.
+static void forget_session_env(pam_handle_t *pamh) {
+    (void)pam_putenv(pamh, SESSION_ENV_NAME);
+}
+
+// Keep session_id as this handle's session. Returns 1 if it is now in PAM data.
+//
+// pam_set_data refuses a call that does not come from inside a PAM dispatch, as
+// when a test drives pam_sm_* directly. The courier variable then stays where it
+// is and serves as the record on its own; see claim_session.
+static int store_session(pam_handle_t *pamh, const char *session_id) {
+    char *copy = strdup(session_id);
+
+    if (copy == NULL) {
+        return 0;
+    }
+    if (pam_set_data(pamh, SESSION_DATA_NAME, copy, free_session_data) != PAM_SUCCESS) {
+        free(copy);
+        return 0;
+    }
+    return 1;
+}
+
+// The auth phase's half: remember the session that just authorized this login.
+void record_session(pam_handle_t *pamh, const char *session_id) {
+    char env[sizeof(SESSION_ENV_NAME) + MAX_SESSION_ID_SIZE];
+
+    if (pamh == NULL) {
+        return;
+    }
+    if (!valid_session_id(session_id)) {
+        log_pam_message(LOG_WARNING, "Broker session ID is not one this module can carry to the session phase; "
+                                     "the login's key will not be revoked when it ends");
+        return;
+    }
+
+    if (!store_session(pamh, session_id)) {
+        log_pam_message(LOG_DEBUG, "Could not keep the broker session in PAM data; relying on %s",
+                        SESSION_ENV_NAME);
+    }
+    snprintf(env, sizeof(env), "%s=%s", SESSION_ENV_NAME, session_id);
+    if (pam_putenv(pamh, env) != PAM_SUCCESS) {
+        log_pam_message(LOG_WARNING, "Could not set %s; under sshd the login's key will not be revoked "
+                                     "when it ends", SESSION_ENV_NAME);
+    }
+}
+
+// The later phases' half: find this handle's session, copying its ID into out
+// (MAX_SESSION_ID_SIZE bytes). Returns 1 if there is a session still to retire,
+// 0 if there is none or it has been retired.
+//
+// PAM data wins when it is there, and a NULL item is a session already retired.
+// Otherwise the courier variable is read, moved into PAM data and deleted. If
+// PAM data cannot hold it, the variable is left in place, because it is then the
+// only record there is.
+int claim_session(pam_handle_t *pamh, char *out) {
+    const void *data = NULL;
+    const char *env;
+
+    if (pamh == NULL) {
+        return 0;
+    }
+
+    if (pam_get_data(pamh, SESSION_DATA_NAME, &data) == PAM_SUCCESS) {
+        forget_session_env(pamh);
+        if (data == NULL) {
+            return 0;
+        }
+        memcpy(out, data, strlen(data) + 1);
+        return 1;
+    }
+
+    env = pam_getenv(pamh, SESSION_ENV_NAME);
+    if (env == NULL) {
+        return 0;
+    }
+    if (!valid_session_id(env)) {
+        log_pam_message(LOG_WARNING, "Ignoring a malformed %s", SESSION_ENV_NAME);
+        forget_session_env(pamh);
+        return 0;
+    }
+    // Copy first: deleting the variable frees the string env points at.
+    memcpy(out, env, strlen(env) + 1);
+    if (store_session(pamh, out)) {
+        forget_session_env(pamh);
+    }
+    return 1;
+}
+
+// Record that this handle's session is retired, so the second of close_session
+// and setcred(PAM_DELETE_CRED) does not revoke it again.
+static void mark_session_retired(pam_handle_t *pamh) {
+    (void)pam_set_data(pamh, SESSION_DATA_NAME, NULL, NULL);
+    forget_session_env(pamh);
+}
+
+// Ask the broker to revoke session_id. Returns PAM_SUCCESS if the session is
+// gone — revoked now, or SESSION_NOT_FOUND because it had already expired or been
+// revoked — and PAM_SESSION_ERR if it may still be there.
+int revoke_broker_session(const char *socket_path, const char *session_id, const char *username) {
+    char response[MAX_RESPONSE_SIZE];
+    json_object *obj, *success_obj = NULL;
+    const char *status, *code, *message;
+    int sock, rc, result;
+
+    sock = connect_to_broker(socket_path);
+    if (sock == -1) {
+        log_pam_message(LOG_ERR, "Failed to connect to authentication broker to revoke session %s",
+                        SAFE(session_id));
+        return PAM_SESSION_ERR;
+    }
+    if (send_session_request(sock, "revoke_session", session_id, username) != 0) {
+        close(sock);
+        return PAM_SESSION_ERR;
+    }
+    rc = receive_auth_response_within(sock, response, sizeof(response), TEARDOWN_READ_TIMEOUT_MS);
+    close(sock);
+    if (rc != RECV_OK) {
+        log_pam_message(LOG_ERR, "No usable reply from the broker to revoking session %s", SAFE(session_id));
+        return PAM_SESSION_ERR;
+    }
+
+    obj = json_tokener_parse(response);
+    if (obj == NULL) {
+        log_pam_message(LOG_ERR, "Failed to parse broker revocation response");
+        return PAM_SESSION_ERR;
+    }
+
+    if (response_protocol_version(obj) != PROTOCOL_VERSION) {
+        log_pam_message(LOG_ERR, "Broker replied to a revocation with protocol version %d; this module speaks %d",
+                        response_protocol_version(obj), PROTOCOL_VERSION);
+        json_object_put(obj);
+        return PAM_SESSION_ERR;
+    }
+
+    status = json_get_string(obj, "status");
+    code = json_get_string(obj, "error_code");
+    message = json_get_string(obj, "error_message");
+    result = PAM_SESSION_ERR;
+
+    if (json_object_object_get_ex(obj, "success", &success_obj) &&
+        json_object_is_type(success_obj, json_type_boolean) && json_object_get_boolean(success_obj) &&
+        status != NULL && strcmp(status, "revoked") == 0) {
+        log_pam_message(LOG_INFO, "Revoked broker session %s for user %s", SAFE(session_id), SAFE(username));
+        result = PAM_SUCCESS;
+    } else if (code != NULL && strcmp(code, "SESSION_NOT_FOUND") == 0) {
+        // Already expired or revoked: there is nothing left to withdraw.
+        log_pam_message(LOG_INFO, "Broker session %s for user %s had already ended", SAFE(session_id),
+                        SAFE(username));
+        result = PAM_SUCCESS;
+    } else {
+        log_pam_message(LOG_ERR, "Broker did not revoke session %s (status=%s, error_code=%s): %s",
+                        SAFE(session_id), SAFE(status), SAFE(code),
+                        SAFE_LEN(message != NULL ? message : "(no message)", LOG_MESSAGE_LEN));
+    }
+
+    json_object_put(obj);
+    return result;
+}
+
+// Retire this handle's session, once. Returns PAM_SUCCESS when it is gone,
+// PAM_IGNORE when this login has no session to retire — it was not authenticated
+// by this module, or the session was retired already — and PAM_SESSION_ERR when
+// the broker could not be told.
+int retire_session(pam_handle_t *pamh, const char *socket_path, const char *username) {
+    char session_id[MAX_SESSION_ID_SIZE];
+    int result;
+
+    if (!claim_session(pamh, session_id)) {
+        return PAM_IGNORE;
+    }
+    result = revoke_broker_session(socket_path, session_id, username);
+    if (result == PAM_SUCCESS) {
+        mark_session_retired(pamh);
+    }
+    return result;
+}
+
+// Is this handle's session still authorized? For PAM_REINITIALIZE_CRED and
+// PAM_REFRESH_CRED, which ask the module to confirm its credential rather than
+// make a new one.
+static int verify_session(pam_handle_t *pamh, const char *socket_path, const char *username) {
+    char session_id[MAX_SESSION_ID_SIZE];
+    char response[MAX_RESPONSE_SIZE];
+    json_object *obj;
+    const char *code;
+    int rc, result, gone;
+
+    if (!claim_session(pamh, session_id)) {
+        return PAM_IGNORE;
+    }
+    rc = broker_check_session_once(socket_path, session_id, username, response, sizeof(response));
+    if (rc != RECV_OK) {
+        return PAM_CRED_UNAVAIL;
+    }
+    obj = json_tokener_parse(response);
+    if (obj == NULL) {
+        log_pam_message(LOG_ERR, "Failed to parse broker session-check response");
+        return PAM_CRED_UNAVAIL;
+    }
+
+    result = classify_response(obj, username);
+    code = json_get_string(obj, "error_code");
+    // The session is gone or no longer good: the credential has expired. A
+    // SESSION_NOT_FOUND arrives as status "error", which classify_response reads
+    // as "no opinion", but here it is an answer — the session is not there.
+    gone = result == PAM_AUTH_ERR || result == PAM_PERM_DENIED || result == BROKER_PENDING ||
+           (code != NULL && (strcmp(code, "SESSION_NOT_FOUND") == 0 || strcmp(code, "SESSION_EXPIRED") == 0 ||
+                             strcmp(code, "SESSION_NOT_ACTIVE") == 0));
+    json_object_put(obj);
+
+    if (result == PAM_SUCCESS) {
+        return PAM_SUCCESS;
+    }
+    if (!gone) {
+        return PAM_CRED_UNAVAIL;
+    }
+    log_pam_message(LOG_NOTICE, "Broker session %s for user %s is no longer authorized (pam result %d)",
+                    SAFE(session_id), SAFE(username), result);
+    return PAM_CRED_EXPIRED;
 }
 
 // PAM authentication function
@@ -1233,19 +1536,69 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
     return retval;
 }
 
-// PAM credential setting function
+// PAM credential setting function.
+//
+// This module's credential is the SSH key the broker provisioned during
+// authentication, so establishing one has already happened by the time setcred
+// runs, and deleting one means retiring the broker session that owns the key
+// (#231). Until then this returned PAM_SUCCESS for every flag, PAM_DELETE_CRED
+// included, and so claimed a cleanup it never did.
+//
+// PAM_ESTABLISH_CRED does not ask the broker anything. The session was authorized
+// a moment ago, and sshd ends the connection when setcred fails after a successful
+// authentication, so a round trip here would add a way to drop good logins and
+// nothing a session check could usefully catch. PAM_REINITIALIZE_CRED and
+// PAM_REFRESH_CRED do ask: they come later, from an application confirming the
+// credential is still good.
+//
+// A login this module did not authenticate has no session here, and every flag
+// answers PAM_IGNORE for it: there is nothing of this module's to establish or
+// delete, and PAM_SUCCESS would claim otherwise. The answer also steers the
+// stack. sshd's monitor runs setcred down the configured chain, not the path its
+// auth child took, so PAM_SUCCESS from a `sufficient` line would skip the setcred
+// of whichever later module did authenticate, and PAM_IGNORE for a login this
+// module did authenticate would fall through to the stack's pam_deny.so. e2e pins
+// both (case_setcred_defers_to_the_module_that_authenticated, and every
+// successful login).
 PAM_EXTERN int pam_sm_setcred(pam_handle_t *pamh, int flags, int argc, const char **argv) {
-    (void)pamh; // no PAM items are read or set in this phase
+    char session_id[MAX_SESSION_ID_SIZE];
+    const char *username;
+    pam_oidc_options opts;
+    int action;
+    int retval;
 
     log_pam_message(LOG_DEBUG, "pam_sm_setcred called with flags: %d", flags);
-    
-    // Parse arguments
-    pam_oidc_options opts;
+
     parse_arguments(argc, argv, &opts);
-    
-    // For OIDC authentication, we don't need to set traditional credentials
-    // The broker handles token management
-    return PAM_SUCCESS;
+
+    // libpam turns a zero into PAM_ESTABLISH_CRED before dispatching; a direct call
+    // gets the same reading.
+    action = flags & (PAM_ESTABLISH_CRED | PAM_DELETE_CRED | PAM_REINITIALIZE_CRED | PAM_REFRESH_CRED);
+    if (action == 0) {
+        action = PAM_ESTABLISH_CRED;
+    }
+
+    if (action == PAM_ESTABLISH_CRED) {
+        // Claiming moves the session out of the PAM environment, which sshd is
+        // about to copy into the user's shell.
+        return claim_session(pamh, session_id) ? PAM_SUCCESS : PAM_IGNORE;
+    }
+
+    if (action != PAM_DELETE_CRED && action != PAM_REINITIALIZE_CRED && action != PAM_REFRESH_CRED) {
+        return PAM_IGNORE;
+    }
+
+    retval = pam_get_user(pamh, &username, NULL);
+    if (retval != PAM_SUCCESS || username == NULL) {
+        log_pam_message(LOG_ERR, "Failed to get username: %s", pam_strerror(pamh, retval));
+        return PAM_CRED_ERR;
+    }
+
+    if (action == PAM_DELETE_CRED) {
+        retval = retire_session(pamh, opts.socket_path, username);
+        return retval == PAM_SESSION_ERR ? PAM_CRED_ERR : retval;
+    }
+    return verify_session(pamh, opts.socket_path, username);
 }
 
 // The module's account-phase verdict, which is "no opinion".
@@ -1297,60 +1650,61 @@ PAM_EXTERN int pam_sm_acct_mgmt(pam_handle_t *pamh, int flags, int argc, const c
     return acct_mgmt_verdict();
 }
 
-// PAM session open function
+// PAM session open function.
+//
+// Nothing is set up here: the key went in during authentication. What open_session
+// does is take the session from the PAM environment, for an application that
+// opens a session without calling setcred first, and answer PAM_IGNORE for a
+// login this module did not authenticate.
 PAM_EXTERN int pam_sm_open_session(pam_handle_t *pamh, int flags, int argc, const char **argv) {
+    char session_id[MAX_SESSION_ID_SIZE];
     const char *username;
-    int retval;
-    
-    log_pam_message(LOG_DEBUG, "pam_sm_open_session called with flags: %d", flags);
-    
-    // Parse arguments
     pam_oidc_options opts;
+    int retval;
+
+    log_pam_message(LOG_DEBUG, "pam_sm_open_session called with flags: %d", flags);
+
     parse_arguments(argc, argv, &opts);
-    
-    // Get username
+
+    if (!claim_session(pamh, session_id)) {
+        return PAM_IGNORE;
+    }
+
     retval = pam_get_user(pamh, &username, NULL);
     if (retval != PAM_SUCCESS) {
         log_pam_message(LOG_ERR, "Failed to get username: %s", pam_strerror(pamh, retval));
         return retval;
     }
-    
-    log_pam_message(LOG_INFO, "Opening session for user: %s", SAFE(username));
-    
-    // Here we could:
-    // 1. Set up SSH keys for the user
-    // 2. Configure environment variables
-    // 3. Set up audit logging for the session
-    
+
+    log_pam_message(LOG_INFO, "Opening session for user %s (broker session %s)", SAFE(username),
+                    SAFE(session_id));
     return PAM_SUCCESS;
 }
 
-// PAM session close function
+// PAM session close function: retire the broker session, which withdraws the
+// login's SSH key (#231).
+//
+// The answer is PAM_SESSION_ERR when the broker could not be told. sshd, login, su
+// and sudo all go on closing regardless, and the shipped stacks mark this module
+// optional; the key then lasts until its expiry-time=, as it always did before.
 PAM_EXTERN int pam_sm_close_session(pam_handle_t *pamh, int flags, int argc, const char **argv) {
     const char *username;
-    int retval;
-    
-    log_pam_message(LOG_DEBUG, "pam_sm_close_session called with flags: %d", flags);
-    
-    // Parse arguments
     pam_oidc_options opts;
+    int retval;
+
+    log_pam_message(LOG_DEBUG, "pam_sm_close_session called with flags: %d", flags);
+
     parse_arguments(argc, argv, &opts);
-    
-    // Get username
+
     retval = pam_get_user(pamh, &username, NULL);
-    if (retval != PAM_SUCCESS) {
+    if (retval != PAM_SUCCESS || username == NULL) {
         log_pam_message(LOG_ERR, "Failed to get username: %s", pam_strerror(pamh, retval));
-        return retval;
+        return PAM_SESSION_ERR;
     }
-    
+
     log_pam_message(LOG_INFO, "Closing session for user: %s", SAFE(username));
-    
-    // Here we could:
-    // 1. Clean up SSH keys
-    // 2. Revoke tokens
-    // 3. Log session closure
-    
-    return PAM_SUCCESS;
+
+    return retire_session(pamh, opts.socket_path, username);
 }
 
 // PAM password change function

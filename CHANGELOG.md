@@ -110,6 +110,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Logging out withdraws the login's SSH key (#231).** `pam_sm_close_session`
+  and `pam_sm_setcred` did nothing and returned `PAM_SUCCESS`, even for
+  `PAM_DELETE_CRED`. A logged-out user's key stayed in `authorized_keys` until its
+  `expiry-time=`, and the audit trail never recorded when a session ended. Now
+  `close_session`, or `setcred(PAM_DELETE_CRED)` for an application with no
+  session phase, sends the broker v1's `revoke_session` for the session that
+  authorized the login. Whichever runs first does it. The broker removes the
+  key, destroys the session's tokens and records `session_revoked`. Under sshd,
+  where authentication runs in a forked child, the session ID reaches the
+  session phase in the PAM environment variable `PAM_OIDC_SESSION_ID`. The
+  module deletes it before sshd builds the user's environment. `setcred` now
+  returns `PAM_IGNORE` for a login the module did not authenticate, and
+  `PAM_REINITIALIZE_CRED` and `PAM_REFRESH_CRED` ask the broker whether the
+  session is still authorized. The shipped stacks already have `session optional
+  pam_oidc.so`; keep it.
 - **Replies keep provider-chosen fields inside protocol v1's budgets, and
   free of control characters (#230).**
   - **Groups and email.** An identity in a few hundred groups made the
@@ -165,6 +180,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`revoke_session` answers as protocol v1 says (#231).** An unknown session
+  got `SESSION_REVOCATION_FAILED` instead of `SESSION_NOT_FOUND`, and another
+  account's session got it instead of `FORBIDDEN`. These are the answers
+  `check_session` gives for the same two conditions. The module reads
+  `SESSION_NOT_FOUND` at logout as "already ended". A revocation also takes the
+  session out of the store before it withdraws the key, as every other ending
+  does since #307, and only the request that removed the session withdraws it,
+  so a logout that races an expiry can't revoke or audit it twice.
 - **An issuer that ends in `/` no longer breaks the device flow (#298).**
   Device-endpoint discovery and the Keycloak-style fallback were built by
   appending to the issuer string, so `https://idp.example.com/application/o/ssh-login/`

@@ -165,8 +165,42 @@ use and why.
 |---|---|---|
 | `auth` | `sufficient` or `required` | The real decision. Runs the device flow, waits for it, and returns success only once the broker has authorized the login. |
 | `account` | **`optional`** | Nothing: returns `PAM_IGNORE`. |
-| `session` | `optional` | Logs session open/close. No decision. |
+| `session` | `optional` | At close, asks the broker to revoke the login's session, which withdraws its SSH key. No decision. |
 | `password` | `optional` | Cannot change a password; returns `PAM_AUTHTOK_ERR`. |
+
+### Logging out withdraws the login's key
+
+A login's SSH key belongs to the broker session that authorized it. When the
+login ends, `pam_sm_close_session` sends the broker `revoke_session` for that
+session, and the broker takes the key out of `authorized_keys`, destroys the
+session's tokens and records `session_revoked` in the audit log. `pam_sm_setcred`
+with `PAM_DELETE_CRED` does the same for an application with no session phase.
+Whichever runs first does it. Before v0.6.0 both did nothing and returned
+success, so a logged-out user's key stayed authorized until its `expiry-time=`
+([#231](https://github.com/scttfrdmn/oidc-pam/issues/231)).
+
+So keep `session optional pam_oidc.so` in the stack. Without it the key is
+withdrawn only by `PAM_DELETE_CRED`, if the application sends one, and otherwise
+by its expiry. If the broker cannot be reached at logout, the module logs the
+failure and returns `PAM_SESSION_ERR`. The login still closes, and the key
+lasts until its expiry, as it always did.
+
+Under sshd, authentication runs in a forked child and the session is opened and
+closed in sshd's monitor process. The module carries the session from one to the
+other in the PAM environment variable `PAM_OIDC_SESSION_ID`, and deletes it at
+`setcred` or `open_session`, before sshd copies the PAM environment into the
+user's shell. Nothing that runs before then should depend on it, and the shell
+will not see it. What can see it in between are the `auth` modules after
+`pam_oidc.so`. With `auth sufficient pam_oidc.so`, as shipped, none runs after a
+success. With `auth required`, every later `auth` line runs, and `pam_exec.so`
+in particular hands the whole PAM environment to its command. The ID is not a
+credential — only root can reach the broker, and the broker revokes a session
+only for its own account — but it is the handle every session verb takes, so
+keep what runs there trusted.
+
+`pam_sm_setcred` returns `PAM_IGNORE` for a login it did not authenticate.
+`PAM_REINITIALIZE_CRED` and `PAM_REFRESH_CRED` ask the broker whether the session
+is still authorized, and return `PAM_CRED_EXPIRED` if it is not.
 
 ### Why `account optional`, never `account sufficient`
 
