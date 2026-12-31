@@ -877,7 +877,7 @@ func (b *Broker) CheckSession(sessionID, userID string) (*AuthResponse, error) {
 
 	// Check if session has expired
 	if session.ExpiresAt.Before(time.Now()) {
-		b.removeSession(sessionID)
+		b.withdrawSession(session, "session_expired")
 		return &AuthResponse{
 			Success:      false,
 			ErrorCode:    "SESSION_EXPIRED",
@@ -953,7 +953,7 @@ func (b *Broker) RefreshSession(sessionID, userID string) (*AuthResponse, error)
 	// the session was renewed — so expiry bounded nothing for a client that kept
 	// calling, and neither did max_session_duration.
 	if session.ExpiresAt.Before(time.Now()) {
-		b.removeSession(sessionID)
+		b.withdrawSession(session, "session_expired")
 		return &AuthResponse{
 			Success:      false,
 			ErrorCode:    "SESSION_EXPIRED",
@@ -966,7 +966,7 @@ func (b *Broker) RefreshSession(sessionID, userID string) (*AuthResponse, error)
 	// re-authenticates, which is the moment policy — group membership, network
 	// requirements, risk — is evaluated again from scratch.
 	if session.MaxDuration > 0 && !time.Now().Before(session.CreatedAt.Add(session.MaxDuration)) {
-		b.removeSession(sessionID)
+		b.withdrawSession(session, "session_expired")
 		return &AuthResponse{
 			Success:      false,
 			ErrorCode:    "SESSION_EXPIRED",
@@ -1213,7 +1213,7 @@ func (b *Broker) denyIfPolicyNoLongerAllows(session *Session) *AuthResponse {
 	// The session is dropped, not merely refused a renewal: policy says this
 	// identity may not have this access, and leaving the session live until its own
 	// expiry would leave the SSH key installed for that whole window.
-	b.removeSession(session.ID)
+	b.withdrawSession(session, "")
 
 	return &AuthResponse{
 		Success:      false,
@@ -1420,6 +1420,54 @@ func (b *Broker) removeSession(sessionID string) {
 	}
 	delete(b.sessions, sessionID)
 	stopPendingFlow(session)
+}
+
+// withdrawSession ends an authorized session and withdraws what it was granted:
+// the session goes from the store first, so nothing can extend it in the
+// meantime, and then its SSH key leaves authorized_keys and its tokens leave the
+// token store. event, if not empty, is the audit event recorded for it; a caller
+// that has already audited why the session ended passes "".
+//
+// (#307) removeSession alone was how CheckSession and RefreshSession ended an
+// expired session, and how a refresh refused by policy ended a live one. Once out
+// of the map, the session was out of reach of the expiry sweep too, so its key
+// stayed until the broker restarted and its tokens until their own expiry. For a
+// policy refusal that meant the user kept their SSH access until the key's
+// expiry-time=: the session disappeared without the revocation its disappearing
+// implied.
+func (b *Broker) withdrawSession(session *Session, event string) {
+	b.removeSession(session.ID)
+
+	if session.SSHKeyID != "" {
+		if err := b.revokeSSHKey(session); err != nil {
+			log.Error().
+				Err(err).
+				Str("session_id", session.ID).
+				Str("ssh_key_id", session.SSHKeyID).
+				Msg("Failed to revoke SSH key for an ended session")
+		}
+	}
+
+	if b.tokenManager != nil {
+		if err := b.tokenManager.RevokeSessionTokens(session.ID); err != nil {
+			log.Error().
+				Err(err).
+				Str("session_id", session.ID).
+				Msg("Failed to revoke stored tokens for an ended session")
+		}
+	}
+
+	if event != "" && b.auditLogger != nil {
+		b.auditLogger.LogAuthEvent(security.AuditEvent{
+			EventType: event,
+			UserID:    session.UserID,
+			SessionID: session.ID,
+			SourceIP:  session.SourceIP,
+			Provider:  session.Provider,
+			Success:   true,
+			Timestamp: time.Now(),
+		})
+	}
 }
 
 // stopPendingFlow releases the goroutine polling for a pending session's device
