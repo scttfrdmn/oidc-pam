@@ -722,24 +722,44 @@ func (s *Server) handleRefreshSession(request *Request) *Response {
 	}
 }
 
-// handleRevokeSession handles session revocation requests
+// handleRevokeSession ends a session at its owner's request. A session that is
+// not there is SESSION_NOT_FOUND and another account's is FORBIDDEN, the answers
+// check_session gives for the same two conditions; this answered both with
+// SESSION_REVOCATION_FAILED, which the wire contract keeps for a handler that
+// failed. The PAM module revokes at session close and reads SESSION_NOT_FOUND as
+// "nothing left to retire" (#231).
 func (s *Server) handleRevokeSession(request *Request) *Response {
 	err := s.broker.RevokeSession(request.SessionID, request.UserID)
-	if err != nil {
-		log.Error().
-			Err(err).
-			Str("session_id", request.SessionID).
-			Msg("Session revocation failed")
+	if err == nil {
+		return &Response{
+			Status: StatusRevoked,
+		}
+	}
 
+	log.Warn().
+		Err(err).
+		Str("session_id", request.SessionID).
+		Msg("Session revocation refused")
+
+	switch {
+	case errors.Is(err, auth.ErrSessionNotFound):
+		return &Response{
+			Success:      false,
+			ErrorCode:    "SESSION_NOT_FOUND",
+			ErrorMessage: clientErrorMessage("SESSION_NOT_FOUND"),
+		}
+	case errors.Is(err, auth.ErrSessionForbidden):
+		return &Response{
+			Success:      false,
+			ErrorCode:    "FORBIDDEN",
+			ErrorMessage: clientErrorMessage("FORBIDDEN"),
+		}
+	default:
 		return &Response{
 			Success:      false,
 			ErrorCode:    "SESSION_REVOCATION_FAILED",
 			ErrorMessage: clientErrorMessage("SESSION_REVOCATION_FAILED"),
 		}
-	}
-
-	return &Response{
-		Status: StatusRevoked,
 	}
 }
 

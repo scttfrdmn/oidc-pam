@@ -1,0 +1,23 @@
+# The stack for case_setcred_defers_to_the_module_that_authenticated (#231): a
+# login pam_oidc.so refuses and the modules after it admit, the shape of any
+# stack with a fallback after pam_oidc.so. pam_permit.so stands in for the
+# fallback. Never ship a stack that ends like this.
+#
+# pam_env.so is there for its setcred, which puts E2E_SETCRED_REACHED in the PAM
+# environment and so in the user's shell. sshd's monitor runs setcred down the
+# live chain, with no record of which module authenticated, so the marker is
+# there only if pam_oidc.so's setcred had no opinion on a login it did not
+# authenticate. A PAM_SUCCESS from a `sufficient` line would end the chain
+# before pam_env.so.
+
+auth        sufficient  pam_oidc.so socket=/var/run/oidc-auth/broker.sock timeout=15 debug
+auth        optional    pam_env.so readenv=1 conffile=/harness/pam-env-marker.conf envfile=/dev/null user_readenv=0
+auth        required    pam_permit.so
+
+account     optional    pam_oidc.so
+account     required    pam_permit.so
+
+session     required    pam_permit.so
+session     optional    pam_oidc.so
+
+password    required    pam_deny.so

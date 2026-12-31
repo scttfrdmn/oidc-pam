@@ -753,3 +753,21 @@ func TestServerConcurrentAuthLimitOverSocket(t *testing.T) {
 	}
 	server.rateLimiter.ReleaseAuth()
 }
+
+// revoke_session on a session that is not there answers SESSION_NOT_FOUND, as the
+// wire contract and check_session do. It answered SESSION_REVOCATION_FAILED,
+// which the contract keeps for a handler that failed; the PAM module revokes at
+// session close and has to tell "already gone" from "could not" (#231).
+func TestRevokingAnUnknownSessionIsSessionNotFound(t *testing.T) {
+	_, socketPath := startSocketTestServer(t, newTestBroker(t), 0, 0)
+
+	resp := sendRequestOverSocket(t, socketPath, &Request{
+		Type:      "revoke_session",
+		UserID:    "test-user",
+		SessionID: "no-such-session",
+	})
+	if resp.Success || resp.Status != StatusError || resp.ErrorCode != "SESSION_NOT_FOUND" {
+		t.Fatalf("revoking an unknown session: success %v, status %q, error_code %q; "+
+			"want an error with SESSION_NOT_FOUND", resp.Success, resp.Status, resp.ErrorCode)
+	}
+}

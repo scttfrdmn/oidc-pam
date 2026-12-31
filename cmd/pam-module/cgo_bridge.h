@@ -132,5 +132,11 @@ const char *log_safe(const char *src, char *dst, size_t dstlen);
 int perform_authentication(pam_handle_t *pamh, const char *socket_path, const char *username,
                            const char *service, const char *rhost, const char *tty, int timeout_s);
 int display_message(pam_handle_t *pamh, const char *message);
+// The session phase (#231): the auth phase records the broker session that
+// authorized the login, and close_session or setcred(PAM_DELETE_CRED) retires it.
+void record_session(pam_handle_t *pamh, const char *session_id);
+int claim_session(pam_handle_t *pamh, char *out);
+int revoke_broker_session(const char *socket_path, const char *session_id, const char *username);
+int retire_session(pam_handle_t *pamh, const char *socket_path, const char *username);
 
 #endif // CGO_BRIDGE_H

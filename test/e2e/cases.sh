@@ -84,7 +84,7 @@ wait_for_polls() {
 # backstop: a login that hangs past every deadline in the system is a failure,
 # not a reason to wedge the suite.
 ssh_login() {
-    local user="$1"
+    local user="$1" command="${2:-echo LOGIN_OK}"
     timeout 90 ssh \
         -F /dev/null \
         -o StrictHostKeyChecking=no \
@@ -94,7 +94,7 @@ ssh_login() {
         -o PasswordAuthentication=no \
         -o NumberOfPasswordPrompts=1 \
         -o ConnectTimeout=5 \
-        "${user}@127.0.0.1" 'echo LOGIN_OK' </dev/null 2>&1
+        "${user}@127.0.0.1" "${command}" </dev/null 2>&1
 }
 
 # attempt_login runs a login to completion, and sets:
@@ -112,10 +112,10 @@ attempt_login() {
 # start_login runs a login in the background, for the cases that need to look at
 # the system while the user is still deciding.
 start_login() {
-    local user="$1"
+    local user="$1" command="${2:-echo LOGIN_OK}"
     LOGIN_FILE="$(mktemp)"
     LOGIN_START="${SECONDS}"
-    ssh_login "${user}" >"${LOGIN_FILE}" 2>&1 &
+    ssh_login "${user}" "${command}" >"${LOGIN_FILE}" 2>&1 &
     LOGIN_PID=$!
     log "login as ${user} started in the background (pid ${LOGIN_PID})"
 }
@@ -129,6 +129,50 @@ reap_login() {
     LOGIN_OUTPUT="$(cat "${LOGIN_FILE}")"
     rm -f "${LOGIN_FILE}"
     log "background login finished: exit ${LOGIN_EXIT} after ${LOGIN_ELAPSED}s"
+}
+
+# A held login stays logged in until release_logins. Since #231 the module
+# revokes a login's key when its session closes, so anything a case asserts about
+# the key of a successful login has to be asserted while that login is still
+# open: after ssh exits, the key is gone or about to be. The remote command
+# reports that the session is open, prints the session's environment — what the
+# user's shell was given — and waits for the release file, with a 60-second
+# backstop of its own.
+RELEASE_FILE=/tmp/e2e-release-logins
+ORPHAN_LOGIN=/tmp/e2e-orphan-login
+HELD_COMMAND="echo LOGIN_OK; env | sed 's/^/SESSION_ENV: /'; i=0; \
+while [ ! -e ${RELEASE_FILE} ] && [ \$i -lt 600 ]; do sleep 0.1; i=\$((i + 1)); done"
+
+start_held_login() {
+    rm -f "${RELEASE_FILE}"
+    start_login "$1" "${HELD_COMMAND}"
+}
+
+# wait_for_session waits until a held login's shell is running, and fails if the
+# login ended first, or never got that far.
+wait_for_session() {
+    local deadline=$((SECONDS + ${1:-60}))
+    while [[ "${SECONDS}" -lt "${deadline}" ]]; do
+        if grep -q 'LOGIN_OK' "${LOGIN_FILE}" 2>/dev/null; then
+            log "the login's session is open"
+            return 0
+        fi
+        if ! kill -0 "${LOGIN_PID}" 2>/dev/null; then
+            reap_login
+            fail "the login ended before its session opened, exit ${LOGIN_EXIT}"
+            printf '%s\n' "${LOGIN_OUTPUT}" | sed 's/^/      ssh: /'
+            return 1
+        fi
+        sleep 1
+    done
+    kill "${LOGIN_PID}" 2>/dev/null
+    fail "the login's session never opened"
+    return 1
+}
+
+# release_logins logs every held login out.
+release_logins() {
+    touch "${RELEASE_FILE}"
 }
 
 # ---------------------------------------------------------------------------
@@ -251,6 +295,22 @@ expect_no_oidc_key_for() {
     fi
 }
 
+# expect_key_withdrawn waits for a logged-out account's broker keys to go. The
+# revocation runs in sshd's monitor as it tears the connection down, which can
+# finish a moment after the client has exited.
+expect_key_withdrawn() {
+    local keys="/home/$1/.ssh/authorized_keys" deadline=$((SECONDS + 15))
+    while grep -q '@oidc-pam-' "${keys}" 2>/dev/null && [[ "${SECONDS}" -lt "${deadline}" ]]; do
+        sleep 1
+    done
+    if grep -q '@oidc-pam-' "${keys}" 2>/dev/null; then
+        fail "${keys} still has an @oidc-pam- key after $1 logged out (#231)"
+        sed 's/^/      authorized_keys: /' "${keys}"
+        return 1
+    fi
+    log "$1's login key was withdrawn at logout"
+}
+
 # oidc_key_blobs prints the base64 blob of every broker-issued entry, one per line,
 # which is what identifies one issued key against another across logins.
 oidc_key_blobs() {
@@ -344,13 +404,12 @@ case_approved_login() {
     # this case also shows that installing a login key preserves it (#171).
     plant_personal_key alice
 
-    start_login alice
+    start_held_login alice
     wait_for_polls 1 30 || { kill "${LOGIN_PID}" 2>/dev/null; return 1; }
 
     control approve >/dev/null
-    reap_login
+    wait_for_session || return 1
 
-    expect_login_ok || return 1
     expect_oidc_key_for alice
     expect_personal_key_for alice
     expect_audit authentication_successful
@@ -364,6 +423,10 @@ case_approved_login() {
         fail "the installed entry has no expiry-time option, so only the broker limits the key"
         sed 's/^/      authorized_keys: /' "/home/alice/.ssh/authorized_keys"
     fi
+
+    release_logins
+    reap_login
+    expect_login_ok || return 1
 
     # The user has to be told where to go, or the device flow is unusable by a
     # human even when it works.
@@ -384,6 +447,58 @@ case_approved_login() {
     else
         fail "the client was never shown the QR code"
         printf '%s\n' "${LOGIN_OUTPUT}" | sed 's/^/      ssh: /'
+    fi
+}
+
+# #231: logging out withdraws the login's key. pam_sm_close_session and
+# pam_sm_setcred did nothing and reported success, so a logged-out user's key
+# stayed authorized until its expiry-time=, and nothing in the audit trail said
+# when the session had ended.
+#
+# The broker session gets from sshd's keyboard-interactive child, where
+# authentication ran, to the monitor, which closes the session, in a PAM
+# environment variable. sshd copies the PAM environment into the user's shell, so
+# the module has to have taken the variable out before then.
+case_logout_withdraws_the_key() {
+    reset_state alice || return 1
+    plant_personal_key alice
+
+    start_held_login alice
+    wait_for_polls 1 30 || { kill "${LOGIN_PID}" 2>/dev/null; return 1; }
+    control approve >/dev/null
+    wait_for_session || return 1
+
+    expect_oidc_key_for alice || { release_logins; reap_login; return 1; }
+    if ! grep -q '^SESSION_ENV: HOME=/home/alice' "${LOGIN_FILE}"; then
+        fail "the session printed no environment, so there is nothing to check it against"
+        sed 's/^/      ssh: /' "${LOGIN_FILE}"
+    elif grep -q '^SESSION_ENV: PAM_OIDC' "${LOGIN_FILE}"; then
+        fail "the broker session ID reached the user's shell environment"
+        grep '^SESSION_ENV: PAM_OIDC' "${LOGIN_FILE}" | sed 's/^/      ssh: /'
+    else
+        log "the user's shell environment does not carry the broker session ID"
+    fi
+    if grep -q '"session_revoked"' < <(audit_since_mark); then
+        fail "the session was revoked while the user was still logged in"
+    fi
+
+    release_logins
+    reap_login
+    expect_login_ok || return 1
+
+    expect_key_withdrawn alice
+    expect_personal_key_for alice
+    expect_audit '"session_revoked"' || return 1
+    expect_module_log 'Revoked broker session'
+
+    # The session revoked is the one this login authenticated.
+    local authorized revoked
+    authorized="$(audit_since_mark | jq -r 'select(.event_type == "authentication_successful") | .session_id')"
+    revoked="$(audit_since_mark | jq -r 'select(.event_type == "session_revoked") | .session_id')"
+    if [[ -n "${authorized}" && "${authorized}" == "${revoked}" ]]; then
+        log "session_revoked names the session the login authenticated"
+    else
+        fail "authenticated session(s) [${authorized}] but revoked [${revoked}]; want the same one, once"
     fi
 }
 
@@ -554,6 +669,48 @@ case_account_stack_denies() {
     expect_audit authentication_successful
 }
 
+# #231: setcred has no opinion on a login the module did not authenticate.
+#
+# sshd's monitor runs setcred down the auth chain as configured, not down the
+# path authentication took, because authentication ran in a forked child. So
+# what pam_oidc.so's setcred returns decides which modules after it run. For a
+# login it authenticated it returns PAM_SUCCESS, which every case above pins: in
+# pam-sshd, anything else falls through to `requisite pam_deny.so` and sshd drops
+# the connection. For a login it refused and a later module admitted, it has to
+# return PAM_IGNORE, or a `sufficient` line ends the chain before the setcred of
+# the module that did authenticate. pam-sshd-fallthrough admits the refused
+# login with pam_permit.so, and pam_env.so's setcred leaves a marker that only
+# arrives if the chain got past pam_oidc.so.
+case_setcred_defers_to_the_module_that_authenticated() {
+    reset_state alice || return 1
+
+    # This stack admits a login the provider refused, so it must not outlive the
+    # case however the case ends. The trap puts the default back on every return,
+    # and run-tests.sh does again before every case, broker_down included.
+    cp /harness/pam-sshd-fallthrough "${PAM_FILE}"
+    trap 'cp /harness/pam-sshd "${PAM_FILE}"' RETURN
+
+    control deny >/dev/null
+    start_held_login alice
+    wait_for_session 60 || return 1
+    release_logins
+    reap_login
+    cp /harness/pam-sshd "${PAM_FILE}"
+
+    expect_login_ok || return 1
+    # pam_oidc.so really did refuse it, or this proves nothing.
+    expect_module_log 'status=denied, error_code=ACCESS_DENIED'
+    if grep -q '^SESSION_ENV: E2E_SETCRED_REACHED=yes' <<<"${LOGIN_OUTPUT}"; then
+        log "the setcred chain went past pam_oidc.so to the modules that admitted the login"
+    else
+        fail "pam_env.so's setcred never ran: pam_oidc.so ended the setcred chain for a login it refused"
+        grep '^SESSION_ENV: ' <<<"${LOGIN_OUTPUT}" | sed 's/^/      ssh: /'
+    fi
+    # And it had no session of its own to retire at logout.
+    expect_no_module_log 'revoke_session'
+    expect_no_audit '"session_revoked"'
+}
+
 # The IPC socket is root-only, enforced by the broker rather than by file
 # permissions alone (broker.yaml deliberately makes the socket world-writable so
 # that this is what gets tested).
@@ -648,11 +805,15 @@ case_rate_limit_is_per_account() {
     # The approval also completes bob's pending flows, which are refused as
     # IDENTITY_MISMATCH — the identity is alice's — and so write no keys.
     control approve >/dev/null
-    attempt_login alice
+    start_held_login alice
+    wait_for_session || return 1
 
-    expect_login_ok || return 1
     expect_audit authentication_successful
     expect_oidc_key_for alice
+
+    release_logins
+    reap_login
+    expect_login_ok
 }
 
 # #161: a user holding a lock in their own home must not affect the broker.
@@ -715,15 +876,22 @@ case_home_lock_does_not_block_login() {
     log "alice is holding /home/alice/.ssh/authorized_keys.lock (pid $(cat "${pidfile}"))"
 
     control approve >/dev/null
-    attempt_login alice
+    start_held_login alice
 
     # A successful login is the whole assertion. Against the old code the broker
     # blocked inside AddPublicKey before it could mark the session active, so the
     # module polled until its own timeout and the login was refused — a lock in
     # alice's home denied alice her own login, and everyone else's cleanup.
-    expect_login_ok || return 1
+    wait_for_session || return 1
     expect_audit authentication_successful
     expect_oidc_key_for alice
+
+    # Logging out writes authorized_keys too, to withdraw the key (#231), and the
+    # lock is still held.
+    release_logins
+    reap_login
+    expect_login_ok || return 1
+    expect_key_withdrawn alice
 }
 
 # #162: a long verification URI must not break the login.
@@ -755,15 +923,16 @@ case_long_verification_uri() {
         return 1
     fi
 
-    start_login alice
+    start_held_login alice
     wait_for_polls 1 30 || { kill "${LOGIN_PID}" 2>/dev/null; return 1; }
 
     control approve >/dev/null
-    reap_login
-
-    expect_login_ok || return 1
+    wait_for_session || return 1
     expect_oidc_key_for alice
     expect_audit authentication_successful
+    release_logins
+    reap_login
+    expect_login_ok || return 1
 
     # The padded URL itself has to have reached the client: a response that quietly
     # dropped the instructions would pass everything above while leaving a real user
@@ -805,11 +974,15 @@ case_second_login_keeps_the_first_key() {
     reset_state alice || return 1
     plant_personal_key alice
 
-    start_login alice
+    # Both logins are held open, because each session's key is withdrawn when that
+    # session ends (#231): what this asserts is two *concurrent* sessions.
+    start_held_login alice
     wait_for_polls 1 30 || { kill "${LOGIN_PID}" 2>/dev/null; return 1; }
     control approve >/dev/null
-    reap_login
-    expect_login_ok || return 1
+    wait_for_session || return 1
+    local first_pid="${LOGIN_PID}" first_file="${LOGIN_FILE}" first_start="${LOGIN_START}"
+    # shellcheck disable=SC2064
+    trap "release_logins; kill ${first_pid} 2>/dev/null; rm -f ${first_file}" RETURN
     expect_oidc_key_for alice || return 1
 
     local first
@@ -819,13 +992,14 @@ case_second_login_keeps_the_first_key() {
         return 1
     fi
 
-    # A second login, from scratch: a new device flow, a new approval, a new key.
+    # A second login, from scratch, while the first is still open: a new device
+    # flow, a new approval, a new key. reset_state touches only the issuer; the
+    # first session is already authorized.
     reset_state alice || return 1
-    start_login alice
+    start_login alice "${HELD_COMMAND}"
     wait_for_polls 1 30 || { kill "${LOGIN_PID}" 2>/dev/null; return 1; }
     control approve >/dev/null
-    reap_login
-    expect_login_ok || return 1
+    wait_for_session || return 1
 
     # One entry per session now, not one per account.
     expect_oidc_key_count alice 2 || return 1
@@ -853,6 +1027,14 @@ case_second_login_keeps_the_first_key() {
     else
         log "both entries carry the expiry-time option sshd enforces"
     fi
+
+    release_logins
+    reap_login
+    expect_login_ok
+    LOGIN_PID="${first_pid}" LOGIN_FILE="${first_file}" LOGIN_START="${first_start}"
+    reap_login
+    expect_login_ok
+    expect_key_withdrawn alice
 }
 
 # A key outlives the broker that issued it, and nothing used to remove it:
@@ -869,12 +1051,16 @@ case_orphan_keys_swept() {
             reset_state alice || return 1
             plant_personal_key alice
 
-            start_login alice
+            # Held open across the restart: logging out would withdraw the key
+            # (#231), and what this case needs is a key whose session the next
+            # broker has never heard of. The login outlives this phase's shell, so
+            # where to find it goes in a file for the check phase.
+            start_held_login alice
             wait_for_polls 1 30 || { kill "${LOGIN_PID}" 2>/dev/null; return 1; }
             control approve >/dev/null
-            reap_login
+            wait_for_session || return 1
+            printf '%s %s\n' "${LOGIN_PID}" "${LOGIN_FILE}" >"${ORPHAN_LOGIN}"
 
-            expect_login_ok || return 1
             expect_oidc_key_for alice
             ;;
         check)
@@ -894,6 +1080,25 @@ case_orphan_keys_swept() {
                 log "the keys the previous broker issued are no longer authorized"
             fi
             expect_personal_key_for alice
+
+            # Now log out. The broker that would know the session is gone, so the
+            # revocation is answered SESSION_NOT_FOUND, which the module takes as
+            # nothing left to withdraw.
+            local pid file deadline=$((SECONDS + 30))
+            read -r pid file <"${ORPHAN_LOGIN}" || { fail "the setup phase left no login to log out"; return 1; }
+            MODULE_MARK=$(wc -l <"${MODULE_LOG}" 2>/dev/null || echo 0)
+            release_logins
+            while kill -0 "${pid}" 2>/dev/null && [[ "${SECONDS}" -lt "${deadline}" ]]; do sleep 1; done
+            if kill -0 "${pid}" 2>/dev/null; then
+                kill "${pid}" 2>/dev/null
+                fail "the held login did not log out when released"
+            fi
+            rm -f "${file}" "${ORPHAN_LOGIN}"
+            deadline=$((SECONDS + 15))
+            while ! grep -q 'had already ended' < <(module_log_since_mark) && [[ "${SECONDS}" -lt "${deadline}" ]]; do
+                sleep 1
+            done
+            expect_module_log 'had already ended'
             ;;
         *)
             fail "orphan_keys_swept must be driven by run-tests.sh, which restarts the broker between its two phases (PHASE=setup then PHASE=check)"
@@ -928,6 +1133,7 @@ case_broker_down() {
 CASES=(
     waits_while_pending
     approved_login
+    logout_withdraws_the_key
     source_ip_is_the_client_address
     long_verification_uri
     never_approved
@@ -937,6 +1143,7 @@ CASES=(
     email_local_part_refused
     group_denied
     account_stack_denies
+    setcred_defers_to_the_module_that_authenticated
     nonroot_ipc_rejected
     rate_limit_is_per_account
     home_lock_does_not_block_login
