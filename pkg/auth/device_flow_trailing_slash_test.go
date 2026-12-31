@@ -20,7 +20,7 @@ func TestGetDeviceAuthorizationEndpointWithTrailingSlashIssuer(t *testing.T) {
 		if r.URL.Path == "/application/o/ssh-login/.well-known/openid-configuration" {
 			discoveryPath = r.URL.Path
 			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprintf(w, `{"device_authorization_endpoint":"%s/application/o/device/"}`, "http://"+r.Host)
+			_, _ = fmt.Fprintf(w, `{"device_authorization_endpoint":"%s/application/o/device/"}`, "http://"+r.Host)
 			return
 		}
 		http.NotFound(w, r)
