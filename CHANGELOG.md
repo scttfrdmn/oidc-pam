@@ -154,6 +154,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   1.27.5. govulncheck moves to v1.11.0 to keep up with the toolchain (#261).
   The same change takes go-oidc 3.22.0, x/crypto 0.62.0, x/sys 0.51.0,
   x/oauth2 0.38.0, codeql-action 4.39.3 and cosign-installer 4.1.3.
+- **The module escapes what it logs from the broker and the client (#230).**
+  The broker's `status`, `error_code`, `error_message`, `user_id` and
+  `session_id`, and the PAM username, service, rhost and tty, went into syslog as
+  they were. Syslog and journald keep them raw, so a control character could
+  forge a log line or send the reading terminal an escape sequence. They now pass
+  through `log_safe`, which replaces C0, DEL, C1, U+2028, U+2029 and malformed
+  UTF-8 with `?` and caps the length. This is the client half of
+  oauth2-pam#49.
 
 ### Fixed
 
