@@ -200,6 +200,10 @@ UsePAM yes
 # the old name as a deprecated alias.
 KbdInteractiveAuthentication yes
 
+# Required, not just tidy. sshd's password method also runs the PAM stack, with a
+# conversation that answers the module's "Press Enter" prompt with the password
+# the client sent and shows the user nothing, so a login by that method starts a
+# device flow nobody can see and waits out its timeout.
 PasswordAuthentication no
 PubkeyAuthentication yes
 ```

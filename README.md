@@ -189,8 +189,9 @@ ssh user@server.company.com
 # 1. QR code displayed or device URL provided
 # 2. User scans QR code or visits URL on mobile device
 # 3. Authenticates with passkey (Face ID/Touch ID)
-# 4. SSH key automatically provisioned
-# 5. SSH session established
+# 4. User presses Enter in the SSH session
+# 5. SSH key automatically provisioned
+# 6. SSH session established
 ```
 
 Every login runs the device flow. `pam_oidc.so` sends no session ID with its

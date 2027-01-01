@@ -32,17 +32,22 @@ package main
 static char captured[65536];
 static size_t captured_len;
 static int captured_overflow;
+// The msg_style of each captured message, in order, so a test can tell a prompt
+// from an informational message.
+static int captured_styles[256];
+static size_t captured_count;
 
 static int capture_conv(int n, const struct pam_message **msg, struct pam_response **resp, void *appdata) {
     (void)appdata;
     for (int i = 0; i < n; i++) {
         size_t len = strlen(msg[i]->msg) + 1;
-        if (len > sizeof(captured) - captured_len) {
+        if (len > sizeof(captured) - captured_len || captured_count == sizeof(captured_styles) / sizeof(captured_styles[0])) {
             captured_overflow++;
             continue;
         }
         memcpy(captured + captured_len, msg[i]->msg, len);
         captured_len += len;
+        captured_styles[captured_count++] = msg[i]->msg_style;
     }
     *resp = calloc((size_t)n, sizeof(struct pam_response));
     return *resp == NULL ? PAM_BUF_ERR : PAM_SUCCESS;
@@ -56,7 +61,32 @@ static int pam_start_capturing(const char *service, const char *user, pam_handle
 
     captured_len = 0;
     captured_overflow = 0;
+    captured_count = 0;
     return pam_start(service, user, &capturing_conv, handle);
+}
+
+static int captured_style(size_t i) {
+    return i < captured_count ? captured_styles[i] : -1;
+}
+
+// A conversation that records informational messages as capture_conv does and
+// fails every prompt, as sshd's password-method conversation fails an echo-on one.
+static int refusing_conv(int n, const struct pam_message **msg, struct pam_response **resp, void *appdata) {
+    for (int i = 0; i < n; i++) {
+        if (msg[i]->msg_style == PAM_PROMPT_ECHO_OFF || msg[i]->msg_style == PAM_PROMPT_ECHO_ON) {
+            return PAM_CONV_ERR;
+        }
+    }
+    return capture_conv(n, msg, resp, appdata);
+}
+
+static int pam_start_refusing_prompts(const char *service, const char *user, pam_handle_t **handle) {
+    static const struct pam_conv conv = { refusing_conv, NULL };
+
+    captured_len = 0;
+    captured_overflow = 0;
+    captured_count = 0;
+    return pam_start(service, user, &conv, handle);
 }
 
 static const char *captured_messages(size_t *len, int *dropped) {
@@ -153,6 +183,24 @@ func startPAMHandleCapturingMessages(service, user string) (*pamHandle, pam.PAMR
 	return &pamHandle{h: handle}, rc
 }
 
+// startPAMHandleRefusingPrompts returns a handle whose conversation shows
+// informational messages and fails every prompt.
+func startPAMHandleRefusingPrompts(service, user string) (*pamHandle, pam.PAMResultCode) {
+	cService := C.CString(service)
+	cUser := C.CString(user)
+	defer func() {
+		C.free(unsafe.Pointer(cService)) // #nosec G103 -- cgo: freeing a C.CString allocation
+		C.free(unsafe.Pointer(cUser))    // #nosec G103 -- cgo: freeing a C.CString allocation
+	}()
+
+	var handle *C.pam_handle_t
+	rc := pam.PAMResultCode(C.pam_start_refusing_prompts(cService, cUser, &handle))
+	if rc != pam.PAMSuccess {
+		return nil, rc
+	}
+	return &pamHandle{h: handle}, rc
+}
+
 // capturedMessages returns the messages shown through a handle from
 // startPAMHandleCapturingMessages, in order, and how many were dropped because
 // the record was full.
@@ -170,6 +218,30 @@ func capturedMessages() (messages []string, dropped int) {
 		raw = raw[end+1:]
 	}
 	return messages, int(overflow)
+}
+
+// capturedStyles returns the msg_style of each message capturedMessages returns,
+// in the same order.
+func capturedStyles(n int) []int {
+	styles := make([]int, n)
+	for i := range styles {
+		styles[i] = int(C.captured_style(C.size_t(i)))
+	}
+	return styles
+}
+
+// The conversation message styles, named from the headers.
+const (
+	pamTextInfo      = int(C.PAM_TEXT_INFO)
+	pamPromptEchoOff = int(C.PAM_PROMPT_ECHO_OFF)
+)
+
+// pamConvErr is PAM_CONV_ERR, named from the headers.
+const pamConvErr = pam.PAMResultCode(C.PAM_CONV_ERR)
+
+// conversationAvailable exposes the module's check for a usable conversation.
+func conversationAvailable(p *pamHandle) bool {
+	return C.conversation_available(p.h) != 0
 }
 
 func (p *pamHandle) close() {

@@ -83,9 +83,13 @@ wait_for_polls() {
 # refusal cannot be papered over by another method, and the outer timeout is a
 # backstop: a login that hangs past every deadline in the system is a failure,
 # not a reason to wedge the suite.
+#
+# The module asks the user to press Enter once they have approved (#193), and
+# askpass.sh answers that prompt as a user would, after copying it into the
+# login's output where a case can see what the user was shown.
 ssh_login() {
     local user="$1" command="${2:-echo LOGIN_OK}"
-    timeout 90 ssh \
+    timeout 90 env SSH_ASKPASS=/harness/askpass.sh SSH_ASKPASS_REQUIRE=force ssh \
         -F /dev/null \
         -o StrictHostKeyChecking=no \
         -o UserKnownHostsFile=/dev/null \
@@ -173,6 +177,23 @@ wait_for_session() {
 # release_logins logs every held login out.
 release_logins() {
     touch "${RELEASE_FILE}"
+}
+
+# wait_for_prompt waits until a background login's output shows the user where
+# to approve it: what a person would have to see before they could approve
+# anything (#193).
+wait_for_prompt() {
+    local deadline=$((SECONDS + ${1:-30}))
+    while [[ "${SECONDS}" -lt "${deadline}" ]]; do
+        if grep -q 'fakeoidc:8443/activate\|WDJB-MJHT' "${LOGIN_FILE}" 2>/dev/null; then
+            log "the client has been shown where to approve the login"
+            return 0
+        fi
+        sleep 1
+    done
+    fail "the login never showed the client where to approve it"
+    sed 's/^/      ssh so far: /' "${LOGIN_FILE}"
+    return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -379,6 +400,11 @@ case_waits_while_pending() {
         return 1
     fi
     log "the login is still waiting, as required"
+
+    # And the user has been told where to go. The device flow is only usable if the
+    # URL and code reach the client while the login waits, and sshd holds
+    # informational messages back until the next prompt (#193).
+    wait_for_prompt 1
     expect_no_oidc_key_for alice
     expect_no_audit authentication_successful
 
@@ -407,6 +433,9 @@ case_approved_login() {
     start_held_login alice
     wait_for_polls 1 30 || { kill "${LOGIN_PID}" 2>/dev/null; return 1; }
 
+    # Approve only once the user could have seen where to: the order a person is
+    # held to, and the one that was impossible over sshd before #193.
+    wait_for_prompt || { kill "${LOGIN_PID}" 2>/dev/null; return 1; }
     control approve >/dev/null
     wait_for_session || return 1
 
