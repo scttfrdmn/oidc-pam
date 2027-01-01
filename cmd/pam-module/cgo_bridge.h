@@ -138,5 +138,6 @@ void record_session(pam_handle_t *pamh, const char *session_id);
 int claim_session(pam_handle_t *pamh, char *out);
 int revoke_broker_session(const char *socket_path, const char *session_id, const char *username);
 int retire_session(pam_handle_t *pamh, const char *socket_path, const char *username);
+int conversation_available(pam_handle_t *pamh);
 
 #endif // CGO_BRIDGE_H

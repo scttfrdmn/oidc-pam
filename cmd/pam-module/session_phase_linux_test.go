@@ -64,7 +64,9 @@ func revocations(b *fakeBroker) []map[string]interface{} {
 // broker.
 func loggedIn(t *testing.T, broker *fakeBroker) (*pamHandle, []string) {
 	t.Helper()
-	handle, rc := startPAMHandleWithoutConversation("other", "testuser")
+	// A conversation is required: without one the module refuses before it asks
+	// the broker anything (#193).
+	handle, rc := startPAMHandleCapturingMessages("other", "testuser")
 	if rc != pam.PAMSuccess {
 		t.Fatalf("pam_start: PAM result %d", rc)
 	}
@@ -324,14 +326,14 @@ func TestAFailedLoginRecordsNoSession(t *testing.T) {
 		}
 		return denied("POLICY_DENIED")
 	})
-	handle, rc := startPAMHandleWithoutConversation("other", "testuser")
+	handle, rc := startPAMHandleCapturingMessages("other", "testuser")
 	if rc != pam.PAMSuccess {
 		t.Fatalf("pam_start: PAM result %d", rc)
 	}
 	defer handle.close()
 
-	if got := smAuthenticate(handle, []string{"socket=" + broker.socketPath, "timeout=10"}); got == pam.PAMSuccess {
-		t.Fatal("a denied login authenticated")
+	if got := smAuthenticate(handle, []string{"socket=" + broker.socketPath, "timeout=10"}); got != pam.PAMPermDenied {
+		t.Fatalf("a POLICY_DENIED login: got PAM result %d, want pam.PAMPermDenied", got)
 	}
 	if v, ok := handle.getenv(sessionEnv); ok {
 		t.Errorf("a denied login left %s = %q", sessionEnv, v)

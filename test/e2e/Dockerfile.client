@@ -79,9 +79,10 @@ COPY test/e2e/pam-sshd-fallthrough /harness/pam-sshd-fallthrough
 COPY test/e2e/pam-env-marker.conf /harness/pam-env-marker.conf
 COPY test/e2e/pam-sshd /harness/pam-sshd
 COPY test/e2e/cases.sh /harness/cases.sh
+COPY test/e2e/askpass.sh /harness/askpass.sh
 COPY test/e2e/entrypoint.sh /harness/entrypoint.sh
 
-RUN chmod 0755 /harness/cases.sh /harness/entrypoint.sh \
+RUN chmod 0755 /harness/cases.sh /harness/entrypoint.sh /harness/askpass.sh \
     && mkdir -p /harness/logs /harness/audit /run/sshd
 
 CMD ["/harness/entrypoint.sh"]

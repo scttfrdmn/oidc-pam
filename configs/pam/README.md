@@ -64,8 +64,11 @@ human with a phone before falling through.
 Several of those callers can never satisfy a device flow: no controlling terminal,
 a conversation function that discards `PAM_TEXT_INFO`, or a graphical prompt that
 renders the QR code as a block of ASCII art. Nothing is admitted that should not
-be — these stacks fail closed — but `sudo` hangs for 90 seconds, the display
-manager shows ASCII art, and cron jobs pay the timeout. Since the shipped stacks
+be — these stacks fail closed — but `sudo` hangs for 90 seconds and the display
+manager shows ASCII art. A caller with no conversation function at all, such as
+cron, is refused at once with `PAM_CONV_ERR`, before a device flow is started
+(#193); one whose conversation exists but shows nothing still waits out the
+timeout. Since the shipped stacks
 have no password fallback, an auth stack that cannot complete is an operator
 locked out of their own machine.
 
@@ -462,6 +465,10 @@ UsePAM yes
 # before OpenSSH 8.7, which still accepts that spelling as a deprecated alias.
 KbdInteractiveAuthentication yes
 
+# Required, not just tidy. sshd's password method also runs the PAM stack, with a
+# conversation that answers the module's "Press Enter" prompt with the password
+# the client sent and shows the user nothing, so a login by that method starts a
+# device flow nobody can see and waits out its timeout.
 PasswordAuthentication no
 PubkeyAuthentication yes
 ```

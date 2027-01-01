@@ -631,12 +631,6 @@ int display_message(pam_handle_t *pamh, const char *message) {
     return PAM_SUCCESS;
 }
 
-// There was a prompt_user() here. It had no caller — this module never asks the
-// user for input, since the device flow happens in the user's browser — and it
-// copied a conversation reply into a buffer whose size only its caller knew
-// (#168). Deleted rather than left for someone to wire up. The device flow needs
-// display_message and nothing else.
-
 // Parse module arguments
 // Parse the module arguments from /etc/pam.d/<service> into opts, which is
 // always fully initialized to the defaults first.
@@ -1028,6 +1022,56 @@ static void show_device_prompt(pam_handle_t *pamh, json_object *response_obj, co
     }
 }
 
+// Does this login have a conversation function at all? Without one nothing can
+// be shown to the user, so a device flow can never be completed.
+int conversation_available(pam_handle_t *pamh) {
+    const struct pam_conv *conv = NULL;
+
+    if (pamh == NULL || pam_get_item(pamh, PAM_CONV, (const void **)&conv) != PAM_SUCCESS) {
+        return 0;
+    }
+    return conv != NULL && conv->conv != NULL;
+}
+
+// The prompt that follows the device instructions (#193).
+#define APPROVAL_PROMPT "Press Enter once you have approved this login: "
+
+// Ask the user to press Enter once they have approved the login, and wait for it.
+//
+// This is what puts the instructions on the user's screen under sshd. sshd's
+// keyboard-interactive handler keeps PAM_TEXT_INFO messages back until the module
+// asks a question or authentication ends, so a module that showed the URL and
+// then polled showed it only once the login was already over, approved or timed
+// out. A human could never complete the flow over SSH. e2e did not notice,
+// because it approves through the fake issuer's control API (#193). A prompt
+// makes sshd send everything accumulated so far, and gives the user a natural way
+// to say they are done. It is echo-off, the reply is not read, and it is wiped
+// before it is freed. oauth2-pam's module does the same.
+static int prompt_for_approval(pam_handle_t *pamh) {
+    struct pam_message msg;
+    const struct pam_message *msgp = &msg;
+    struct pam_response *resp = NULL;
+    const struct pam_conv *conv = NULL;
+    int retval;
+
+    retval = pam_get_item(pamh, PAM_CONV, (const void **)&conv);
+    if (retval != PAM_SUCCESS || conv == NULL || conv->conv == NULL) {
+        return PAM_CONV_ERR;
+    }
+
+    msg.msg_style = PAM_PROMPT_ECHO_OFF;
+    msg.msg = APPROVAL_PROMPT;
+    retval = conv->conv(1, &msgp, &resp, conv->appdata_ptr);
+    if (resp != NULL) {
+        if (resp->resp != NULL) {
+            explicit_bzero(resp->resp, strlen(resp->resp));
+            free(resp->resp);
+        }
+        free(resp);
+    }
+    return retval;
+}
+
 // Seconds on a monotonic clock, so a wall-clock adjustment mid-login cannot
 // extend or collapse the authentication budget.
 static long monotonic_seconds(void) {
@@ -1174,6 +1218,15 @@ int perform_authentication(pam_handle_t *pamh, const char *socket_path, const ch
     poll_interval = response_poll_interval(response_obj);
     show_device_prompt(pamh, response_obj, classify_login_type(service, tty));
     json_object_put(response_obj);
+
+    if (pamh != NULL) {
+        rc = prompt_for_approval(pamh);
+        if (rc != PAM_SUCCESS) {
+            log_pam_message(LOG_ERR, "Conversation failed while showing device instructions: %s",
+                            pam_strerror(pamh, rc));
+            return PAM_CONV_ERR;
+        }
+    }
 
     log_pam_message(LOG_INFO, "Waiting up to %ds for device authorization by user %s (session %s)",
                     timeout_s, SAFE(username), SAFE(session_id));
@@ -1525,6 +1578,24 @@ PAM_EXTERN int pam_sm_authenticate(pam_handle_t *pamh, int flags, int argc, cons
     retval = get_user_info(pamh, &username, &service, &rhost, &tty);
     if (retval != PAM_SUCCESS) {
         return retval;
+    }
+
+    // (#193) A login with no conversation function cannot be shown a device code,
+    // so a device flow for it could only wait out its timeout and fail. cron and
+    // some polkit paths call PAM this way. Answer at once, before the broker
+    // starts a flow nobody can finish.
+    //
+    // The answer is PAM_CONV_ERR, a failure, and not PAM_IGNORE. In the shipped
+    // `auth sufficient` stacks the two come to the same thing: a sufficient
+    // module's failure is ignored and the rest of the stack decides. In a
+    // second-factor stack — a password module, then `auth required pam_oidc.so` —
+    // a required module that answers PAM_IGNORE is skipped, and the password
+    // alone would authenticate. The second factor has to fail closed.
+    if (!conversation_available(pamh)) {
+        log_pam_message(LOG_WARNING, "Service %s has no PAM conversation, so a device code cannot be shown "
+                                     "to %s; refusing without starting a device flow",
+                        SAFE(service), SAFE(username));
+        return PAM_CONV_ERR;
     }
 
     log_pam_message(LOG_INFO, "Authenticating user: %s", SAFE(username));

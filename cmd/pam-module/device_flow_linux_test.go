@@ -687,31 +687,41 @@ func TestPerformAuthenticationReadsThePollInterval(t *testing.T) {
 //
 // This drives pam_sm_authenticate rather than perform_authentication so the handle
 // and the module arguments both travel the path PAM uses.
-func TestAuthenticateSurvivesAMissingConversationFunction(t *testing.T) {
+func TestAServiceWithNoConversationIsRefusedAtOnce(t *testing.T) {
 	// Not parallel: pam_sm_authenticate parses module arguments, which sets the
 	// module's process-wide debug flag.
-	broker := newFakeBroker(t, func(n int, _ map[string]interface{}) interface{} {
-		if n == 1 {
-			// Carries instructions, so the module tries to show them.
-			return deviceStarted("sess-noconv")
-		}
-		return denied("ACCESS_DENIED")
+	//
+	// (#193) A login that cannot be shown a device code cannot complete a device
+	// flow. The module used to run one anyway, sleeping out its whole timeout
+	// before failing, and starting a flow at the broker and the provider that
+	// nobody could finish. It now refuses with PAM_CONV_ERR before it calls the
+	// broker. Not PAM_IGNORE: behind `auth required`, as a second factor, an
+	// ignored module is skipped and the factor would fail open. (#168) is why this
+	// handle is interesting at all: calling through it used to crash the auth child.
+	broker := newFakeBroker(t, func(int, map[string]interface{}) interface{} {
+		return deviceStarted("sess-noconv")
 	})
 
-	handle, rc := startPAMHandleWithoutConversation("other", "testuser")
+	handle, rc := startPAMHandleWithoutConversation("cron", "testuser")
 	if rc != pam.PAMSuccess {
 		t.Fatalf("pam_start: PAM result %d", rc)
 	}
 	defer handle.close()
-
-	got := smAuthenticate(handle, []string{"socket=" + broker.socketPath, "timeout=10"})
-	if got != pam.PAMAuthError {
-		t.Fatalf("authentication with no conversation function: got PAM result %d, want "+
-			"pam.PAMAuthError (%d)", got, pam.PAMAuthError)
+	if conversationAvailable(handle) {
+		t.Fatal("a handle with a NULL conversation function reads as having one")
 	}
-	if n := len(broker.received()); n < 2 {
-		t.Fatalf("expected the module to carry on past the undisplayable message and poll, "+
-			"got %d request(s)", n)
+
+	start := time.Now()
+	got := smAuthenticate(handle, []string{"socket=" + broker.socketPath, "timeout=10"})
+	if got != pamConvErr {
+		t.Fatalf("authentication with no conversation function: got PAM result %d, want PAM_CONV_ERR (%d)",
+			got, pamConvErr)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("took %v to decide it could not show the user anything; want well under the 10s timeout", elapsed)
+	}
+	if n := len(broker.received()); n != 0 {
+		t.Errorf("the module sent the broker %d request(s) for a login it could not complete", n)
 	}
 }
 
@@ -767,8 +777,22 @@ func TestTheModuleDrawsTheQRCodeFromItsOwnField(t *testing.T) {
 			if len(messages) == 0 || messages[0] != instructions {
 				t.Fatalf("first message shown = %q, want the instructions %q", messages, instructions)
 			}
+
+			// (#193) Everything is informational except the last message, the one
+			// prompt, which is what makes sshd send the rest to the client.
+			styles := capturedStyles(len(messages))
+			last := len(messages) - 1
+			if styles[last] != pamPromptEchoOff || !strings.Contains(messages[last], "Press Enter") {
+				t.Errorf("last message = %q (style %d); want the echo-off approval prompt", messages[last], styles[last])
+			}
+			for i, style := range styles[:last] {
+				if style != pamTextInfo {
+					t.Errorf("message %d %q has style %d, want PAM_TEXT_INFO", i, messages[i], style)
+				}
+			}
+
 			drawn := false
-			for _, m := range messages {
+			for _, m := range messages[:last] {
 				if m == art {
 					drawn = true
 				}
@@ -776,8 +800,8 @@ func TestTheModuleDrawsTheQRCodeFromItsOwnField(t *testing.T) {
 			if drawn != tt.drawn {
 				t.Errorf("QR art drawn = %v, want %v; messages shown: %q", drawn, tt.drawn, messages)
 			}
-			if !tt.drawn && len(messages) != 1 {
-				t.Errorf("shown %q; want only the instructions", messages)
+			if !tt.drawn && len(messages) != 2 {
+				t.Errorf("shown %q; want only the instructions and the prompt", messages)
 			}
 		})
 	}
@@ -796,7 +820,7 @@ func TestDebugFlagDoesNotOutliveItsInvocation(t *testing.T) {
 		return denied("NO_LOCAL_ACCOUNT")
 	})
 
-	handle, rc := startPAMHandleWithoutConversation("other", "testuser")
+	handle, rc := startPAMHandleCapturingMessages("other", "testuser")
 	if rc != pam.PAMSuccess {
 		t.Fatalf("pam_start: PAM result %d", rc)
 	}
@@ -993,4 +1017,31 @@ func TestPerformAuthenticationReportsAnOversizedResponse(t *testing.T) {
 			t.Fatalf("got PAM result %d, want pam.PAMServiceError (%d)", got, pam.PAMServiceError)
 		}
 	})
+}
+
+// A conversation that cannot answer the approval prompt ends the login there
+// (#193). It is a failure, not a reason to poll on regardless: the user has not
+// been shown the code, and under sshd's password method the "reply" would have
+// been the user's password.
+func TestAFailedApprovalPromptEndsTheLogin(t *testing.T) {
+	// Not parallel: the captured conversation and the debug flag are process-wide.
+	broker := newFakeBroker(t, func(n int, _ map[string]interface{}) interface{} {
+		if n == 1 {
+			return deviceStarted("sess-noprompt")
+		}
+		return authenticated("sess-noprompt")
+	})
+
+	handle, rc := startPAMHandleRefusingPrompts("sshd", "testuser")
+	if rc != pam.PAMSuccess {
+		t.Fatalf("pam_start: PAM result %d", rc)
+	}
+	defer handle.close()
+
+	if got := smAuthenticate(handle, []string{"socket=" + broker.socketPath, "timeout=10"}); got != pamConvErr {
+		t.Fatalf("got PAM result %d, want PAM_CONV_ERR (%d)", got, pamConvErr)
+	}
+	if n := len(broker.received()); n != 1 {
+		t.Errorf("the module sent %d request(s); want only the authenticate, and no polling after the prompt failed", n)
+	}
 }
