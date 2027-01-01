@@ -370,7 +370,7 @@ func BenchmarkAcquireReleaseAuth(b *testing.B) {
 // endpoint, which this test cannot do — so "bob is unaffected by alice's traffic"
 // and "alice's polls are unaffected" are asserted against the limiter above.
 func TestHandleRequestChargesTheAccountNamedInTheRequest(t *testing.T) {
-	server, err := NewServer(filepath.Join(t.TempDir(), "test.sock"), nil, 0660, "", false, 2, 0)
+	server, err := NewServer(filepath.Join(t.TempDir(), "test.sock"), nil, 0660, "", 2, 0)
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}

@@ -15,9 +15,8 @@ server:
   # Production ships 0660 (root plus one group). Here any process can *connect*,
   # so that the harness can assert the broker itself refuses a non-root peer
   # (see case_nonroot_ipc_rejected) instead of the kernel refusing it at open
-  # time — which would leave require_peer_auth untested.
+  # time — which would leave the broker's peer check untested.
   socket_mode: 438
-  require_peer_auth: true
   log_level: "debug"
 
 oidc:

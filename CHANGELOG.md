@@ -89,6 +89,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`server.require_peer_auth` has no effect (#154).** The broker serves only root
+  peers, always. The key gated a second copy of the same check, which could never
+  fire because the first had already refused every peer it would have, so
+  `require_peer_auth: false` never relaxed anything. The key is still accepted so
+  existing files load, and `false` now logs a warning at startup.
 - **A broker that cannot decide is no longer reported as a failed login (#230).**
   The module and `pkg/pam` now map a refusal by its `status` first, then its
   `error_code`:
@@ -188,6 +193,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   session out of the store before it withdraws the key, as every other ending
   does since #307, and only the request that removed the session withdraws it,
   so a logout that races an expiry can't revoke or audit it twice.
+- **A refused peer that sent a request gets its `PEER_REFUSED` (#154).** The
+  broker answered a non-root peer without reading its request, and the close
+  that followed reset the connection. pam_oidc still read the reply, but a client
+  that stops at the reset, such as `nc`, saw a bare close and could not tell a
+  refusal from a crash. The broker now reads and discards the request first,
+  bounded by the request size limit and one second.
 - **An issuer that ends in `/` no longer breaks the device flow (#298).**
   Device-endpoint discovery and the Keycloak-style fallback were built by
   appending to the issuer string, so `https://idp.example.com/application/o/ssh-login/`

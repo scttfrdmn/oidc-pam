@@ -21,17 +21,16 @@ import (
 
 // Server handles IPC communication with PAM modules
 type Server struct {
-	socketPath      string
-	socketMode      os.FileMode
-	socketGroup     string
-	requirePeerAuth bool
-	broker          *auth.Broker
-	rateLimiter     *RateLimiter
-	listener        net.Listener
-	stopChan        chan struct{}
-	wg              sync.WaitGroup
-	stopOnce        sync.Once
-	connSem         chan struct{} // bounds concurrent in-flight connections (L-4)
+	socketPath  string
+	socketMode  os.FileMode
+	socketGroup string
+	broker      *auth.Broker
+	rateLimiter *RateLimiter
+	listener    net.Listener
+	stopChan    chan struct{}
+	wg          sync.WaitGroup
+	stopOnce    sync.Once
+	connSem     chan struct{} // bounds concurrent in-flight connections (L-4)
 
 	// peerVerifier, when non-nil, replaces the platform peer-credential check. See
 	// verifyPeer: it exists so this package's socket-level tests can run as an
@@ -114,16 +113,15 @@ type Response struct {
 // NewServer creates a new IPC server. maxRequestsPerMinute and
 // maxConcurrentAuths configure per-account rate limiting and the global
 // concurrent auth cap respectively. Values <= 0 disable that limit.
-func NewServer(socketPath string, broker *auth.Broker, socketMode os.FileMode, socketGroup string, requirePeerAuth bool, maxRequestsPerMinute, maxConcurrentAuths int) (*Server, error) {
+func NewServer(socketPath string, broker *auth.Broker, socketMode os.FileMode, socketGroup string, maxRequestsPerMinute, maxConcurrentAuths int) (*Server, error) {
 	return &Server{
-		socketPath:      socketPath,
-		socketMode:      socketMode,
-		socketGroup:     socketGroup,
-		requirePeerAuth: requirePeerAuth,
-		broker:          broker,
-		rateLimiter:     NewRateLimiter(maxRequestsPerMinute, maxConcurrentAuths),
-		stopChan:        make(chan struct{}),
-		connSem:         make(chan struct{}, maxConcurrentConnections),
+		socketPath:  socketPath,
+		socketMode:  socketMode,
+		socketGroup: socketGroup,
+		broker:      broker,
+		rateLimiter: NewRateLimiter(maxRequestsPerMinute, maxConcurrentAuths),
+		stopChan:    make(chan struct{}),
+		connSem:     make(chan struct{}, maxConcurrentConnections),
 	}, nil
 }
 
@@ -396,6 +394,29 @@ func (s *Server) rejectMalformed(conn net.Conn, peerUID uint32, errorCode, error
 	s.sendErrorResponse(conn, "RATE_LIMITED", clientErrorMessage("RATE_LIMITED"))
 }
 
+// refusalReadTimeout bounds how long refusePeer waits for the request it
+// discards. A real client sends its request as soon as it has connected, so this
+// is only ever reached by a peer that sends nothing, which still gets its reply.
+const refusalReadTimeout = time.Second
+
+// refusePeer answers a peer the broker will not serve with PEER_REFUSED, once it
+// has read and discarded the peer's request.
+//
+// The read is what gets the reply delivered. Closing a Unix socket with a request
+// still unread resets the connection on Linux. A client that reads the reply at
+// once, as pam_oidc does, still gets it. One that stops at the reset, as nc
+// does, saw a bare close and could not tell "the broker refused me" from "the
+// broker crashed": in a container, nc got the reply once in ten tries (#154).
+// Protocol v1 allows either a reply or a close here; this makes the reply the
+// one that arrives. The read is bounded by maxRequestSize and by
+// refusalReadTimeout, and nothing in what it reads is acted on.
+func (s *Server) refusePeer(conn net.Conn) {
+	_ = conn.SetReadDeadline(time.Now().Add(refusalReadTimeout))
+	var discarded struct{}
+	_ = json.NewDecoder(io.LimitReader(conn, maxRequestSize)).Decode(&discarded)
+	s.sendErrorResponse(conn, "PEER_REFUSED", "Connection rejected")
+}
+
 // handleConnection handles a single IPC connection
 func (s *Server) handleConnection(conn net.Conn) {
 	defer s.wg.Done()
@@ -410,36 +431,17 @@ func (s *Server) handleConnection(conn net.Conn) {
 	// to clear it and void every deadline on the connection (#216).
 	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
 
-	// Verify peer is root — PAM modules always run as root
+	// The one peer check: the peer must be root, because PAM modules run as root.
+	// It is unconditional. A second check used to follow it when require_peer_auth
+	// was set, repeating the same uid test, and could never fire because this one
+	// had already refused every peer it would have; require_peer_auth: false relaxed
+	// nothing either (#154). The key is still read so existing files load, and
+	// cmd/broker warns when it is false.
 	peerUID, err := s.verifyPeer(conn)
 	if err != nil {
 		log.Warn().Err(err).Msg("Rejected IPC connection from non-root peer")
-		s.sendErrorResponse(conn, "PEER_REFUSED", "Connection rejected")
+		s.refusePeer(conn)
 		return
-	}
-
-	// Verify peer credentials if required
-	if s.requirePeerAuth {
-		uid, gid, err := getPeerCredentials(conn)
-		if err != nil {
-			log.Warn().
-				Err(err).
-				Msg("Failed to get peer credentials, rejecting connection")
-			s.sendErrorResponse(conn, "PEER_REFUSED", "Failed to verify peer credentials")
-			return
-		}
-		if uid != 0 {
-			log.Warn().
-				Uint32("uid", uid).
-				Uint32("gid", gid).
-				Msg("Connection from non-root process rejected")
-			s.sendErrorResponse(conn, "PEER_REFUSED", "Only root processes are allowed to connect")
-			return
-		}
-		log.Debug().
-			Uint32("uid", uid).
-			Uint32("gid", gid).
-			Msg("Peer credentials verified")
 	}
 
 	// Rate limiting for requests that reach a handler happens in handleRequest, once

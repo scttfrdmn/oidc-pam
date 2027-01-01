@@ -28,7 +28,7 @@ func newAdminTestServer(t *testing.T) (*Server, *auth.Broker) {
 
 	broker := newTestBroker(t)
 
-	server, err := NewServer(filepath.Join(tempDir, "ipc.sock"), broker, 0660, "", false, 0, 0)
+	server, err := NewServer(filepath.Join(tempDir, "ipc.sock"), broker, 0660, "", 0, 0)
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}

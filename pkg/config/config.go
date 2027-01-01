@@ -26,9 +26,11 @@ type Config struct {
 
 // ServerConfig contains server-specific configuration
 type ServerConfig struct {
-	SocketPath      string        `mapstructure:"socket_path"`
-	SocketMode      os.FileMode   `mapstructure:"socket_mode"`
-	SocketGroup     string        `mapstructure:"socket_group"`
+	SocketPath  string      `mapstructure:"socket_path"`
+	SocketMode  os.FileMode `mapstructure:"socket_mode"`
+	SocketGroup string      `mapstructure:"socket_group"`
+	// RequirePeerAuth has no effect: the broker serves only root peers and cannot
+	// be told otherwise (#154). It is read so that files setting it still load.
 	RequirePeerAuth bool          `mapstructure:"require_peer_auth"`
 	LogLevel        string        `mapstructure:"log_level"`
 	AuditLog        string        `mapstructure:"audit_log"`

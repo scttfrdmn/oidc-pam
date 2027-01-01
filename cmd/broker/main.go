@@ -89,8 +89,16 @@ func main() {
 		log.Info().Str("addr", cfg.Server.MetricsAddr).Msg("Prometheus metrics endpoint enabled")
 	}
 
+	// (#154) The broker serves root and nobody else, whatever this says. The key
+	// used to gate a second, unreachable copy of that check, so false never relaxed
+	// anything; it is still read so that existing files load.
+	if !cfg.Server.RequirePeerAuth {
+		log.Warn().Msg("server.require_peer_auth: false has no effect: the broker serves only root peers; " +
+			"remove the setting")
+	}
+
 	// Create IPC server for PAM communication
-	ipcServer, err := ipc.NewServer(cfg.Server.SocketPath, broker, cfg.Server.SocketMode, cfg.Server.SocketGroup, cfg.Server.RequirePeerAuth, cfg.Security.RateLimiting.MaxRequestsPerMinute, cfg.Security.RateLimiting.MaxConcurrentAuths)
+	ipcServer, err := ipc.NewServer(cfg.Server.SocketPath, broker, cfg.Server.SocketMode, cfg.Server.SocketGroup, cfg.Security.RateLimiting.MaxRequestsPerMinute, cfg.Security.RateLimiting.MaxConcurrentAuths)
 	if err != nil {
 		log.Fatal().
 			Err(err).

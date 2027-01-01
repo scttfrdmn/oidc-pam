@@ -3,6 +3,7 @@ package ipc
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -47,7 +48,7 @@ func TestNewServer(t *testing.T) {
 	socketPath := filepath.Join(tempDir, "test.sock")
 	broker := createTestBroker(t)
 
-	server, err := NewServer(socketPath, broker, 0660, "", false, 0, 0)
+	server, err := NewServer(socketPath, broker, 0660, "", 0, 0)
 	if err != nil {
 		t.Fatalf("Failed to create server: %v", err)
 	}
@@ -65,7 +66,7 @@ func TestServerLifecycle(t *testing.T) {
 
 	socketPath := filepath.Join(tempDir, "test.sock")
 	broker := createTestBroker(t)
-	server, err := NewServer(socketPath, broker, 0660, "", false, 0, 0)
+	server, err := NewServer(socketPath, broker, 0660, "", 0, 0)
 	if err != nil {
 		t.Fatalf("Failed to create server: %v", err)
 	}
@@ -169,7 +170,7 @@ func TestServerInvalidSocketPath(t *testing.T) {
 	}
 	invalidPath := filepath.Join(blocker, "test.sock")
 	broker := createTestBroker(t)
-	server, err := NewServer(invalidPath, broker, 0660, "", false, 0, 0)
+	server, err := NewServer(invalidPath, broker, 0660, "", 0, 0)
 	if err != nil {
 		t.Fatalf("Failed to create server: %v", err)
 	}
@@ -193,7 +194,7 @@ func TestServerStopBeforeStart(t *testing.T) {
 
 	socketPath := filepath.Join(tempDir, "test.sock")
 	broker := createTestBroker(t)
-	server, err := NewServer(socketPath, broker, 0660, "", false, 0, 0)
+	server, err := NewServer(socketPath, broker, 0660, "", 0, 0)
 	if err != nil {
 		t.Fatalf("Failed to create server: %v", err)
 	}
@@ -214,7 +215,7 @@ func TestServerDoubleStop(t *testing.T) {
 
 	socketPath := filepath.Join(tempDir, "test.sock")
 	broker := createTestBroker(t)
-	server, err := NewServer(socketPath, broker, 0660, "", false, 0, 0)
+	server, err := NewServer(socketPath, broker, 0660, "", 0, 0)
 	if err != nil {
 		t.Fatalf("Failed to create server: %v", err)
 	}
@@ -271,7 +272,7 @@ func TestServerHandleRequest(t *testing.T) {
 
 	socketPath := filepath.Join(tempDir, "test.sock")
 	broker := createTestBroker(t)
-	server, err := NewServer(socketPath, broker, 0660, "", false, 0, 0)
+	server, err := NewServer(socketPath, broker, 0660, "", 0, 0)
 	if err != nil {
 		t.Fatalf("Failed to create server: %v", err)
 	}
@@ -300,7 +301,7 @@ func TestServerHandleRequestUnknownTypeDoesNotEcho(t *testing.T) {
 
 	socketPath := filepath.Join(tempDir, "test.sock")
 	broker := createTestBroker(t)
-	server, err := NewServer(socketPath, broker, 0660, "", false, 0, 0)
+	server, err := NewServer(socketPath, broker, 0660, "", 0, 0)
 	if err != nil {
 		t.Fatalf("Failed to create server: %v", err)
 	}
@@ -335,7 +336,7 @@ func TestServerHandleAuthenticate(t *testing.T) {
 
 	socketPath := filepath.Join(tempDir, "test.sock")
 	broker := createTestBroker(t)
-	server, err := NewServer(socketPath, broker, 0660, "", false, 0, 0)
+	server, err := NewServer(socketPath, broker, 0660, "", 0, 0)
 	if err != nil {
 		t.Fatalf("Failed to create server: %v", err)
 	}
@@ -372,7 +373,7 @@ func TestServerHandleCheckSession(t *testing.T) {
 
 	socketPath := filepath.Join(tempDir, "test.sock")
 	broker := createTestBroker(t)
-	server, err := NewServer(socketPath, broker, 0660, "", false, 0, 0)
+	server, err := NewServer(socketPath, broker, 0660, "", 0, 0)
 	if err != nil {
 		t.Fatalf("Failed to create server: %v", err)
 	}
@@ -402,7 +403,7 @@ func TestServerHandleRefreshSession(t *testing.T) {
 
 	socketPath := filepath.Join(tempDir, "test.sock")
 	broker := createTestBroker(t)
-	server, err := NewServer(socketPath, broker, 0660, "", false, 0, 0)
+	server, err := NewServer(socketPath, broker, 0660, "", 0, 0)
 	if err != nil {
 		t.Fatalf("Failed to create server: %v", err)
 	}
@@ -432,7 +433,7 @@ func TestServerHandleRevokeSession(t *testing.T) {
 
 	socketPath := filepath.Join(tempDir, "test.sock")
 	broker := createTestBroker(t)
-	server, err := NewServer(socketPath, broker, 0660, "", false, 0, 0)
+	server, err := NewServer(socketPath, broker, 0660, "", 0, 0)
 	if err != nil {
 		t.Fatalf("Failed to create server: %v", err)
 	}
@@ -509,7 +510,7 @@ func TestServerFormatInstructions(t *testing.T) {
 
 	socketPath := filepath.Join(tempDir, "test.sock")
 	broker := createTestBroker(t)
-	server, err := NewServer(socketPath, broker, 0660, "", false, 0, 0)
+	server, err := NewServer(socketPath, broker, 0660, "", 0, 0)
 	if err != nil {
 		t.Fatalf("Failed to create server: %v", err)
 	}
@@ -597,7 +598,7 @@ func startSocketTestServer(t *testing.T, broker *auth.Broker, maxRequestsPerMinu
 	t.Cleanup(func() { _ = os.RemoveAll(tempDir) })
 
 	socketPath := filepath.Join(tempDir, "test.sock")
-	server, err := NewServer(socketPath, broker, 0660, "", false, maxRequestsPerMinute, maxConcurrentAuths)
+	server, err := NewServer(socketPath, broker, 0660, "", maxRequestsPerMinute, maxConcurrentAuths)
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
@@ -720,7 +721,7 @@ func TestServerConcurrentAuthLimitOverSocket(t *testing.T) {
 	socketPath := filepath.Join(tempDir, "test.sock")
 
 	// rate limiting disabled, maxConcurrentAuths=1, no broker, requirePeerAuth=false
-	server, err := NewServer(socketPath, nil, 0660, "", false, 0, 1)
+	server, err := NewServer(socketPath, nil, 0660, "", 0, 1)
 	if err != nil {
 		t.Fatalf("Failed to create server: %v", err)
 	}
@@ -769,5 +770,89 @@ func TestRevokingAnUnknownSessionIsSessionNotFound(t *testing.T) {
 	if resp.Success || resp.Status != StatusError || resp.ErrorCode != "SESSION_NOT_FOUND" {
 		t.Fatalf("revoking an unknown session: success %v, status %q, error_code %q; "+
 			"want an error with SESSION_NOT_FOUND", resp.Success, resp.Status, resp.ErrorCode)
+	}
+}
+
+// startRefusingTestServer is startSocketTestServer for a peer the broker must
+// refuse: the stand-in peer check reports a non-root uid.
+func startRefusingTestServer(t *testing.T) string {
+	t.Helper()
+
+	tempDir, err := os.MkdirTemp("", "ipc-refuse")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tempDir) })
+
+	socketPath := filepath.Join(tempDir, "test.sock")
+	server, err := NewServer(socketPath, nil, 0660, "", 0, 0)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	server.peerVerifier = func(net.Conn) (uint32, error) { return 1000, errors.New("peer UID 1000 is not root") }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	if err := server.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = server.Stop() })
+	return socketPath
+}
+
+// A refused peer's request is read before it is answered (#154). The broker
+// used to answer at once and close with the request unread, and on Linux that
+// close resets the connection: a client that reads the reply straight away still
+// gets it, but one that stops at the reset, as nc does, saw a bare close and
+// could not tell a refusal from a crash. The request is sent in two parts here,
+// so a broker that answers before reading it has closed the connection by the
+// time the second part is written.
+func TestARefusedPeersRequestIsReadBeforeItIsAnswered(t *testing.T) {
+	socketPath := startRefusingTestServer(t)
+
+	request := `{"protocol_version":1,"type":"check_session","user_id":"alice","session_id":"s"}`
+	half := len(request) / 2
+
+	conn, err := net.Dial("unix", socketPath)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	if _, err := conn.Write([]byte(request[:half])); err != nil {
+		t.Fatalf("write the first part: %v", err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if _, err := conn.Write([]byte(request[half:])); err != nil {
+		t.Fatalf("write the rest: %v: the broker answered before reading the request", err)
+	}
+
+	var resp Response
+	if err := json.NewDecoder(conn).Decode(&resp); err != nil {
+		t.Fatalf("no refusal arrived: %v", err)
+	}
+	if resp.Success || resp.ErrorCode != "PEER_REFUSED" {
+		t.Fatalf("success %v, error_code %q; want PEER_REFUSED", resp.Success, resp.ErrorCode)
+	}
+}
+
+// A peer that sends nothing is refused too, once the broker stops waiting for it.
+func TestARefusedPeerThatSentNothingGetsItsRefusal(t *testing.T) {
+	socketPath := startRefusingTestServer(t)
+
+	conn, err := net.Dial("unix", socketPath)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	var resp Response
+	if err := json.NewDecoder(conn).Decode(&resp); err != nil {
+		t.Fatalf("no refusal arrived: %v", err)
+	}
+	if resp.ErrorCode != "PEER_REFUSED" {
+		t.Fatalf("error_code %q, want PEER_REFUSED", resp.ErrorCode)
 	}
 }

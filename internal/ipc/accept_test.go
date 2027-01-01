@@ -22,7 +22,7 @@ import (
 // wired with configs/pam/ssh, `auth sufficient pam_oidc.so` then fails for every
 // login and falls through to pam_deny (#216).
 func TestAcceptLoopSurvivesATransientAcceptError(t *testing.T) {
-	server, err := NewServer(filepath.Join(t.TempDir(), "unused.sock"), nil, 0660, "", false, 0, 0)
+	server, err := NewServer(filepath.Join(t.TempDir(), "unused.sock"), nil, 0660, "", 0, 0)
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
@@ -65,7 +65,7 @@ func TestAcceptLoopSurvivesATransientAcceptError(t *testing.T) {
 // A closed listener is the one accept error that does mean stop: Stop closes it, and
 // retrying forever would leak a goroutine per Server for the life of the process.
 func TestAcceptLoopStopsWhenTheListenerIsClosed(t *testing.T) {
-	server, err := NewServer(filepath.Join(t.TempDir(), "unused.sock"), nil, 0660, "", false, 0, 0)
+	server, err := NewServer(filepath.Join(t.TempDir(), "unused.sock"), nil, 0660, "", 0, 0)
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}

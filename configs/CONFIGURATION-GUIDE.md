@@ -563,7 +563,7 @@ absent.
 |---|---|---|
 | `server.socket_mode` | `0660` | Permission bits on the broker's Unix socket. |
 | `server.socket_group` | *(unset)* | Group that owns the socket. With `0660` this is what decides who may open it at all. |
-| `server.require_peer_auth` | `true` | Verify the peer's credentials over `SO_PEERCRED` and accept uid 0 only. Turning this off lets any local process talk to the broker; there is no reason to. |
+| `server.require_peer_auth` | `true` | No effect. The broker always checks the peer's credentials over `SO_PEERCRED` and serves uid 0 only; `false` does not relax that, and logs a warning at startup. The key is still accepted so existing files load (#154). |
 | `server.metrics_addr` | *(unset)* | TCP address for the Prometheus `/metrics` endpoint, e.g. `127.0.0.1:9090`. Unset means no listener. The endpoint is unauthenticated — bind it to loopback. |
 | `authentication.idle_timeout` | *(unset)* | Expire a session this long after its last use, in addition to `token_lifetime`. Unset means only `token_lifetime` applies. |
 | `authentication.max_pending_auths_per_source` | `5` | How many logins one account may have awaiting device approval at once from one source address. Clamped to 1–32; `0` means the default, not "unlimited". See below. |
