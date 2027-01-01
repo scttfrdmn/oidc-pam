@@ -715,20 +715,12 @@ case_setcred_defers_to_the_module_that_authenticated() {
 # permissions alone (broker.yaml deliberately makes the socket world-writable so
 # that this is what gets tested).
 #
-# Two probes, because of #154. The broker closes the connection with the peer's
-# request still unread, and Linux discards a queued response when a socket is
-# closed with unread data — so whether a non-root peer that *sends* a request gets
-# its refusal back is a race with the close, and has been observed both ways (on
-# this machine: nothing at all; on the CI runner: the refusal). A peer that
-# connects and sends nothing always receives it.
-#
-# So the two probes assert different things. The silent one pins the refusal and
-# its code, which is a real guarantee. The request one asserts only that the
-# request was not *served*, which holds however the race falls.
-#
-# The code is PEER_REFUSED, protocol v1's one code for every peer refused before
-# its request is read (#306). Which of the two peer checks answered is in the
-# broker's log, not on the wire.
+# Two probes: one that sends nothing, and one that sends a request, as every real
+# client does. Both must get PEER_REFUSED, protocol v1's one code for a peer
+# refused before its request is served (#306). The second used to get a bare
+# close: the broker answered without reading the request, and the close that
+# followed reset the connection before nc read the reply (#154). It now reads and
+# discards the request first.
 case_nonroot_ipc_rejected() {
     reset_state alice || return 1
 
@@ -751,6 +743,10 @@ case_nonroot_ipc_rejected() {
     # version 1, #146), so success alone no longer shows that one was served.
     if grep -qE '"success":true|"status":"pending"' <<<"${response}"; then
         fail "the broker started an authentication for a non-root process"
+    elif grep -q 'PEER_REFUSED' <<<"${response}"; then
+        log "the broker refused the non-root request, and the refusal arrived"
+    else
+        fail "a non-root peer that sent a request got no PEER_REFUSED reply (#154)"
     fi
 
     # And nothing was started on its behalf: a served request would have begun a

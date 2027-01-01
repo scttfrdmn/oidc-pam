@@ -89,7 +89,7 @@ func TestStartRefusesAWorldWritableSocketDirectory(t *testing.T) {
 
 	// Sanity: the directory as created is trusted, so the refusal below is caused by
 	// the mode change and nothing else.
-	server, err := NewServer(socketPath, nil, 0660, "", false, 0, 0)
+	server, err := NewServer(socketPath, nil, 0660, "", 0, 0)
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
@@ -104,7 +104,7 @@ func TestStartRefusesAWorldWritableSocketDirectory(t *testing.T) {
 		t.Fatalf("Chmod: %v", err)
 	}
 
-	server, err = NewServer(socketPath, nil, 0660, "", false, 0, 0)
+	server, err = NewServer(socketPath, nil, 0660, "", 0, 0)
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
