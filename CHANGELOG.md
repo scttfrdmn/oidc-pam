@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2027-01-01
+
 ### Breaking
 
 - **The broker and the PAM module speak protocol version 1, and must be upgraded
@@ -199,6 +201,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that stops at the reset, such as `nc`, saw a bare close and could not tell a
   refusal from a crash. The broker now reads and discards the request first,
   bounded by the request size limit and one second.
+- **The device code shows under sshd, and a service with no conversation is
+  refused at once (#193).** sshd's keyboard-interactive method holds back
+  `PAM_TEXT_INFO` messages until the next prompt or the end of authentication, so
+  the verification URL and code only appeared after the login had already waited
+  out its timeout. After showing them, the module now asks the user to press
+  Enter once they have approved, which makes sshd deliver the instructions; the
+  wait for approval starts when Enter is pressed. A caller with no conversation
+  function at all, such as cron, gets `PAM_CONV_ERR` before the broker is asked
+  for a device code, instead of a device flow nobody can see. sshd must run with
+  `PasswordAuthentication no`: its password method answers the prompt with the
+  password and shows the user nothing (#314).
 - **An issuer that ends in `/` no longer breaks the device flow (#298).**
   Device-endpoint discovery and the Keycloak-style fallback were built by
   appending to the issuer string, so `https://idp.example.com/application/o/ssh-login/`
